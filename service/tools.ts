@@ -1,0 +1,114 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import * as z from "zod";
+import { Engine } from "./engine.ts";
+import { WorldError } from "./foundry.ts";
+import type { Identity } from "./storage.ts";
+
+const uuid = z.string().min(3).max(300);
+const requestId = z.string().min(8).max(128).regex(/^[a-zA-Z0-9._:-]+$/).describe("A new client-generated ID, reused only to recover this exact request.");
+const revision = z.string().regex(/^[0-9a-f]{16}$/).describe("Revision from a fresh record read.");
+const family = z.enum(["journal", "journal_page", "folder", "actor", "item", "spell", "macro", "scene", "token", "placeable"]);
+const fields = z.record(z.string(), z.json());
+const artwork = z.string().min(1).max(500).describe("Existing artwork path in Foundry's Data source.");
+const tokenActor = z.boolean().optional().describe("Set only to edit the synthetic actor of an unlinked token.");
+
+const entry = {
+  create: z.object({
+    family, placeableType: z.enum(["AmbientLight", "AmbientSound", "Drawing", "Level", "Note", "Region", "Tile", "Wall"]).optional(),
+    parentUuid: uuid.optional(), sourceUuid: uuid.optional(), artwork: artwork.optional(), data: fields
+  }),
+  patch: z.object({ uuid, tokenActor, expectedRevision: revision, patch: fields, artwork: artwork.optional() }),
+  delete: z.object({ uuid, confirmation: z.string().regex(/^[0-9a-f]{64}$/) }),
+  reorder: z.object({ uuid, expectedRevision: revision, pages: z.array(uuid).min(1).max(100) }),
+  assign_spell: z.object({ actorUuid: uuid, tokenActor, entryUuid: uuid, sourceUuid: uuid, expectedRevision: revision, rank: z.number().int().min(0).max(10).optional() }),
+  prepare_spell: z.object({ entryUuid: uuid, spellUuid: uuid, expectedRevision: revision, rank: z.number().int().min(0).max(10), slot: z.number().int().min(0).max(99) })
+};
+
+const descriptions = {
+  create: "Create a world or embedded record, optionally copying a visible source. Use parentUuid for owned items, journal pages and scene placeables. Provide a Foundry actorId when creating a token.",
+  patch: "Update only the listed editable fields. Use Foundry field paths, such as text.content or system.attributes.hp.value. Macro commands are stored without executing them.",
+  delete: "Delete the specific record and its previewed children or dependencies after the user confirms the deletion preview.",
+  reorder: "Put every page of a journal into the requested order.",
+  assign_spell: "Add or move a spell to a compatible spellcasting entry on the receiving PF2e actor.",
+  prepare_spell: "Prepare an assigned PF2e spell in a specific slot. Slot is zero-indexed."
+};
+
+const failureDescriptions = " Recoverable errors include WORLD_UNAVAILABLE, NOT_FOUND, FORBIDDEN, STALE, and REQUEST_ID_REUSED. Inspect request_status to recover a write after a disconnect.";
+const errorSchema = z.object({ code: z.string(), message: z.string() });
+const withError = (result: z.ZodType) => z.object({ result: result.optional(), error: errorSchema.optional() });
+const recordRef = z.object({
+  worldId: z.string(), uuid, id: z.string(), name: z.string(), parentUuid: uuid.nullable(), documentName: z.string(),
+  type: z.string().nullable().optional(), revision: revision.optional(), compendium: z.string().optional()
+});
+const resultRef = recordRef.partial().required({ worldId: true, uuid: true });
+const outcome = withError(z.object({
+  worldId: z.string(), requestId, steps: z.array(z.object({
+    index: z.number().int(), operation: z.string(), state: z.enum(["confirmed", "unknown", "rejected", "not_run"]),
+    changes: z.array(z.object({
+      action: z.enum(["create", "update", "delete"]), target: resultRef,
+      changes: z.array(z.object({ field: z.string(), before: z.json(), after: z.json() })).optional(),
+      affected: z.array(recordRef).optional()
+    })),
+    error: errorSchema.optional()
+  }))
+}));
+const connection = withError(z.object({
+  available: z.boolean(), worldId: z.string(), userId: z.string(), worldName: z.string().optional(),
+  userName: z.string().optional(), gm: z.boolean().optional(), coreVersion: z.string().optional(),
+  systemId: z.string().optional(), systemVersion: z.string().optional(), error: errorSchema.optional()
+}));
+
+function wrap<Arguments>(handler: (args: Arguments) => Promise<unknown>) {
+  return async (args: Arguments) => {
+    try {
+      const structuredContent = { result: await handler(args) };
+      return { structuredContent, content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }] };
+    } catch (caught) {
+      const error = caught instanceof WorldError ? { code: caught.code, message: caught.message } :
+        { code: "INTERNAL", message: "The service could not complete the operation." };
+      if (!(caught instanceof WorldError)) console.error("Unhandled MCP operation failure", caught instanceof Error ? caught.name : "Unknown");
+      const structuredContent = { error };
+      return { isError: true, structuredContent, content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }] };
+    }
+  };
+}
+
+export function buildTools(engine: Engine, identity: Identity) {
+  const server = new McpServer({ name: "foundry-vtt-mcp", version: "0.1.0" });
+  server.registerTool("world_status", { description: "Identify the world, Foundry user and system, and check whether world operations are available.", inputSchema: z.object({}), outputSchema: connection, annotations: { readOnlyHint: true } }, wrap(() => engine.worldStatus(identity)));
+  server.registerTool("search_records", {
+    description: "Search only records visible to this Foundry user. Select an exact UUID before writing. Pages, owned items and placed tokens can be scoped by their parent.",
+    inputSchema: z.object({ family, query: z.string().max(200).optional(), parentUuid: uuid.optional(),
+      offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(100).optional(), compendium: z.boolean().optional() }),
+    outputSchema: withError(z.object({ worldId: z.string(), records: z.array(recordRef), nextOffset: z.number().nullable() })),
+    annotations: { readOnlyHint: true }
+  }, wrap(args => engine.world.call(identity, "search", args)));
+  server.registerTool("read_record", { description: "Read a visible record and its visible children by Foundry UUID.", inputSchema: z.object({ uuid, tokenActor }),
+    outputSchema: withError(recordRef.extend({ data: fields, children: z.array(recordRef), active: z.boolean().optional(), linked: z.boolean().optional(), sourceActorUuid: uuid.nullable().optional() })),
+    annotations: { readOnlyHint: true } }, wrap(args => engine.world.call(identity, "read", args)));
+  server.registerTool("preview_delete", { description: "List the exact records affected by deletion. Show the preview to the user and get confirmation before deleting.", inputSchema: z.object({ uuid }),
+    outputSchema: withError(z.object({ worldId: z.string(), target: recordRef, affected: z.array(recordRef), confirmation: z.string() })),
+    annotations: { readOnlyHint: true } }, wrap(args => engine.preview(identity, args.uuid)));
+  server.registerTool("request_status", { description: "Retrieve the per-operation result for an earlier request, including confirmed, unknown, rejected, and not-run steps.", inputSchema: z.object({ requestId }), outputSchema: outcome, annotations: { readOnlyHint: true } }, wrap(args => engine.requestStatus(identity, args.requestId)));
+  const names = { create: "create_record", patch: "patch_record", delete: "delete_record", reorder: "reorder_journal_pages", assign_spell: "assign_spell", prepare_spell: "prepare_spell" };
+  for (const operation of Object.keys(names) as (keyof typeof names)[]) {
+    const inputSchema = entry[operation].extend({ requestId });
+    server.registerTool(names[operation], { description: descriptions[operation] + failureDescriptions,
+      inputSchema, outputSchema: outcome, annotations: { readOnlyHint: false, destructiveHint: operation !== "create", idempotentHint: true }
+    }, wrap<z.infer<typeof inputSchema>>(({ requestId, ...input }) => engine.mutate(identity, requestId, [{ operation, input }])));
+  }
+  const batchEntry = z.discriminatedUnion("operation", [
+    z.object({ operation: z.literal("create"), input: entry.create }),
+    z.object({ operation: z.literal("patch"), input: entry.patch }),
+    z.object({ operation: z.literal("delete"), input: entry.delete }),
+    z.object({ operation: z.literal("reorder"), input: entry.reorder }),
+    z.object({ operation: z.literal("assign_spell"), input: entry.assign_spell }),
+    z.object({ operation: z.literal("prepare_spell"), input: entry.prepare_spell })
+  ]);
+  server.registerTool("write_batch", {
+    description: "Apply independent writes in order. Stops at the first failed or unresolved operation and returns the status of every step." + failureDescriptions,
+    inputSchema: z.object({ requestId, steps: z.array(batchEntry).min(1).max(20) }), outputSchema: outcome,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
+  }, wrap(args => engine.mutate(identity, args.requestId, args.steps)));
+  return server;
+}

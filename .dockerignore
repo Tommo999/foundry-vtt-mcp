@@ -1,0 +1,6 @@
+.codex-attachments
+.git
+.env
+node_modules
+*.pem
+*.zip

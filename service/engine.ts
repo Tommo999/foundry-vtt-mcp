@@ -1,0 +1,182 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { digest, type Audit, type Identity, type Plan, type Request, type Result, type Step, type Store } from "./storage.ts";
+import { WorldError, type World, type WorldStatus } from "./foundry.ts";
+
+export type Mutation = { operation: string; input: Record<string, unknown> };
+type Ask = Identity & { requestId: string };
+const randomId = () => randomBytes(8).toString("hex");
+const offline = new Set(["WORLD_UNAVAILABLE", "SESSION_LOST", "FOUNDRY_ERROR", "UNKNOWN", "DUPLICATE"]);
+
+function problem(error: unknown) {
+  return error instanceof WorldError ? { code: error.code, message: error.message } :
+    { code: "UNKNOWN", message: "The outcome could not be verified." };
+}
+
+export class Engine {
+  store: Store;
+  world: World;
+  #queue = new Map<string, Promise<unknown>>();
+  #provisioned = new Set<string>();
+
+  constructor(store: Store, world: World) { this.store = store; this.world = world; }
+
+  #serial<T>(worldId: string, fn: () => Promise<T>) {
+    const previous = this.#queue.get(worldId) ?? Promise.resolve();
+    const run = previous.then(fn);
+    const tail = run.catch(() => {});
+    this.#queue.set(worldId, tail);
+    void tail.then(() => { if (this.#queue.get(worldId) === tail) this.#queue.delete(worldId); });
+    return run;
+  }
+
+  async worldStatus(identity: Identity) {
+    try {
+      const status = await this.world.call<WorldStatus>(identity, "status");
+      return { available: true, ...status };
+    } catch (error) {
+      return { available: false, ...identity, error: problem(error) };
+    }
+  }
+
+  async preview(identity: Identity, uuid: string) {
+    const plan = await this.world.call<Plan>(identity, "plan", { operation: "delete", input: { uuid } });
+    return {
+      worldId: identity.worldId, target: plan.steps[0].target, affected: plan.steps[0].affected,
+      confirmation: this.store.seal({ purpose: "delete", identity, plan })
+    };
+  }
+
+  async #provision(worldId: string) {
+    if (this.#provisioned.has(worldId)) return;
+    const gm = this.world.auditGm(worldId);
+    if (!gm) throw new WorldError("AUDIT_UNAVAILABLE", "Configure a managed GM session for the Change Log.");
+    await this.world.call(gm, "provision", { userIds: this.world.identities(worldId) });
+    this.#provisioned.add(worldId);
+  }
+
+  async #publish(worldId: string) {
+    const gm = this.world.auditGm(worldId);
+    const rows = this.store.unpublished(worldId);
+    if (!gm || !rows.length) return;
+    try {
+      this.store.published(await this.world.call<string[]>(gm, "auditPublish", { rows }));
+    } catch {
+      this.#provisioned.delete(worldId);
+      console.error(`Change Log publication pending for world ${worldId}.`);
+    }
+  }
+
+  #finish(request: Request, step: Step, results: Result[]) {
+    step.state = "confirmed";
+    step.results = results;
+    step.error = undefined;
+    const rows = results.map((result, index) => ({
+      ...result, id: this.store.seal({ receiptId: step.receiptId, index }).slice(0, 16),
+      worldId: request.worldId, userId: request.userId, requestId: request.requestId,
+      at: step.at!, userName: step.userName!
+    })) satisfies Audit[];
+    this.store.save(request, rows);
+  }
+
+  async #recover(request: Request) {
+    for (const step of request.steps.filter(step => step.state === "submitted")) {
+      try {
+        const receipt = await this.world.call<string | null>(request, "receipt", { receiptId: step.receiptId });
+        if (receipt !== step.seal) continue;
+        const results = await this.world.call<Result[]>(request, "recover", { expectedPlan: step.plan });
+        this.#finish(request, step, results);
+      } catch (error) {
+        step.error = problem(error);
+        this.store.save(request);
+      }
+    }
+  }
+
+  async #response(request: Request, fresh = false) {
+    const steps = [];
+    for (const [index, step] of request.steps.entries()) {
+      const changes = [];
+      for (const result of step.results ?? []) {
+        if (fresh) {
+          changes.push(result);
+        } else if (result.action === "delete") {
+          changes.push({ action: result.action, target: { worldId: request.worldId, uuid: result.target.uuid } });
+        } else {
+          try {
+            await this.world.call(request, "read", { uuid: result.target.uuid });
+            changes.push(result);
+          } catch { /* A replay must honor current visibility. */ }
+        }
+      }
+      steps.push({ index, operation: step.operation, state: step.state === "submitted" ? "unknown" : step.state,
+        changes, ...(step.error ? { error: step.error } : {}) });
+    }
+    return { worldId: request.worldId, requestId: request.requestId, steps };
+  }
+
+  requestStatus(identity: Identity, requestId: string) {
+    return this.#serial(identity.worldId, async () => {
+      const request = this.store.get(identity, requestId);
+      if (!request) throw new WorldError("NOT_FOUND", "This request ID was not found for the current user and world.");
+      await this.#recover(request);
+      await this.#publish(identity.worldId);
+      return this.#response(request);
+    });
+  }
+
+  mutate(identity: Identity, requestId: string, mutations: Mutation[]) {
+    return this.#serial(identity.worldId, async () => {
+      const key: Ask = { ...identity, requestId };
+      const hash = digest(mutations);
+      const existing = this.store.get(identity, requestId);
+      if (existing) {
+        if (existing.hash !== hash) throw new WorldError("REQUEST_ID_REUSED", "Use a new request ID for different input.");
+        await this.#recover(existing);
+        await this.#publish(identity.worldId);
+        return this.#response(existing);
+      }
+      const status = await this.world.call<WorldStatus>(identity, "status");
+      if (status.systemId !== "pf2e") throw new WorldError("UNSUPPORTED_SYSTEM", "Open the configured PF2e world.");
+      await this.#provision(identity.worldId);
+      const request: Request = { ...key, hash, steps: mutations.map(mutation => ({
+        state: "not_run", operation: mutation.operation, input: mutation.input
+      })) };
+      this.store.add(request);
+      for (const [index, step] of request.steps.entries()) {
+        try {
+          const input = { ...step.input, id: randomId(), levelId: randomId() };
+          const expectedPlan = await this.world.call<Plan>(identity, "plan", { operation: step.operation, input });
+          if (step.operation === "delete") {
+            const expected = this.store.seal({ purpose: "delete", identity, plan: expectedPlan });
+            const supplied = String(step.input.confirmation);
+            if (!/^[0-9a-f]{64}$/.test(supplied) || !timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(supplied, "hex"))) {
+              throw new WorldError("STALE", "The deletion preview changed. Get a new preview before confirming.");
+            }
+          }
+          const receiptId = this.store.seal({ key, index }).slice(0, 16);
+          const seal = this.store.seal({ receiptId, expectedPlan });
+          Object.assign(step, { state: "submitted", plan: expectedPlan, receiptId, seal, userName: status.userName,
+            at: new Date().toISOString() });
+          this.store.save(request);
+          const results = await this.world.call<Result[]>(identity, "commit", { operation: step.operation, input, expectedPlan, receiptId, seal });
+          this.#finish(request, step, results);
+        } catch (error) {
+          step.error = problem(error);
+          if (step.state !== "submitted" || !offline.has(step.error.code)) step.state = "rejected";
+          if (step.error.code === "AUDIT_UNAVAILABLE") this.#provisioned.delete(identity.worldId);
+          this.store.save(request);
+          break;
+        }
+      }
+      await this.#publish(identity.worldId);
+      return this.#response(request, true);
+    });
+  }
+
+  async reconcile() {
+    await Promise.all(this.world.worlds().map(worldId => this.#serial(worldId, async () => {
+      for (const request of this.store.pending(worldId)) await this.#recover(request);
+      await this.#publish(worldId);
+    })));
+  }
+}

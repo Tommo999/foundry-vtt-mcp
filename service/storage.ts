@@ -1,0 +1,125 @@
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+export type Identity = { worldId: string; userId: string };
+export type Change = { field: string; before: unknown; after: unknown };
+export type RecordRef = { uuid: string; id: string; name: string; documentName: string; parentUuid: string | null; worldId: string; revision?: string };
+export type Result = { target: RecordRef; action: "create" | "update" | "delete"; changes: Change[]; affected: RecordRef[] };
+export type Plan = { steps: (Result & { uuid: string; data: unknown })[]; checks: { uuid: string; revision: string }[] };
+export type Audit = Result & Identity & { id: string; requestId: string; userName: string; at: string };
+export type Step = {
+  state: "not_run" | "submitted" | "confirmed" | "rejected";
+  operation: string; input: Record<string, unknown>; plan?: Plan; receiptId?: string; seal?: string;
+  at?: string; userName?: string; results?: Result[]; error?: { code: string; message: string }
+};
+export type Request = Identity & { requestId: string; hash: string; steps: Step[] };
+
+export const stateDirectory = process.env.STATE_DIRECTORY ?? ".state";
+
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+      .map(([key, entry]) => [key, canonical(entry)]));
+  }
+  return value;
+}
+
+export function digest(value: unknown) {
+  return createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex");
+}
+
+function tokenHash(token: string) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+export class Store {
+  #db: DatabaseSync;
+
+  constructor(directory = stateDirectory) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    this.#db = new DatabaseSync(join(directory, "mcp.sqlite"));
+    this.#db.exec(`
+      PRAGMA busy_timeout = 5000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, worldId TEXT NOT NULL, userId TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS requests (
+        worldId TEXT NOT NULL, userId TEXT NOT NULL, requestId TEXT NOT NULL, body TEXT NOT NULL,
+        PRIMARY KEY (worldId, userId, requestId)
+      );
+      CREATE TABLE IF NOT EXISTS audit (
+        id TEXT PRIMARY KEY, worldId TEXT NOT NULL, body TEXT NOT NULL, published INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    this.#db.prepare("INSERT OR IGNORE INTO config VALUES ('receipt-key', ?)").run(randomBytes(32).toString("hex"));
+  }
+
+  issue(identity: Identity) {
+    const token = randomBytes(32).toString("base64url");
+    this.#db.prepare("INSERT INTO tokens VALUES (?, ?, ?)").run(tokenHash(token), identity.worldId, identity.userId);
+    return token;
+  }
+
+  revoke(identity: Identity) {
+    return this.#db.prepare("DELETE FROM tokens WHERE worldId = ? AND userId = ?").run(identity.worldId, identity.userId).changes;
+  }
+
+  authenticate(token?: string): Identity | undefined {
+    if (!token || !/^[a-zA-Z0-9_-]{43}$/.test(token)) return undefined;
+    return this.#db.prepare("SELECT worldId, userId FROM tokens WHERE hash = ?").get(tokenHash(token)) as Identity | undefined;
+  }
+
+  seal(value: unknown) {
+    const { value: key } = this.#db.prepare("SELECT value FROM config WHERE key = 'receipt-key'").get() as { value: string };
+    return createHmac("sha256", Buffer.from(key, "hex")).update(JSON.stringify(canonical(value))).digest("hex");
+  }
+
+  get(identity: Identity, requestId: string): Request | undefined {
+    const row = this.#db.prepare("SELECT body FROM requests WHERE worldId = ? AND userId = ? AND requestId = ?")
+      .get(identity.worldId, identity.userId, requestId);
+    return row ? JSON.parse(String(row.body)) : undefined;
+  }
+
+  add(request: Request) {
+    this.#db.prepare("INSERT INTO requests VALUES (?, ?, ?, ?)")
+      .run(request.worldId, request.userId, request.requestId, JSON.stringify(request));
+  }
+
+  save(request: Request, audit: Audit[] = []) {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      this.#db.prepare("UPDATE requests SET body = ? WHERE worldId = ? AND userId = ? AND requestId = ?")
+        .run(JSON.stringify(request), request.worldId, request.userId, request.requestId);
+      const insert = this.#db.prepare("INSERT OR IGNORE INTO audit (id, worldId, body) VALUES (?, ?, ?)");
+      for (const row of audit) insert.run(row.id, row.worldId, JSON.stringify(row));
+      this.#db.exec("COMMIT");
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  pending(worldId: string): Request[] {
+    return this.#db.prepare(`
+      SELECT body FROM requests WHERE worldId = ? AND EXISTS (
+        SELECT 1 FROM json_each(requests.body, '$.steps') WHERE json_extract(value, '$.state') = 'submitted'
+      ) LIMIT 50
+    `).all(worldId).map(row => JSON.parse(String(row.body)));
+  }
+
+  unpublished(worldId: string): Audit[] {
+    return this.#db.prepare("SELECT body FROM audit WHERE worldId = ? AND published = 0 ORDER BY rowid LIMIT 50")
+      .all(worldId).map(row => JSON.parse(String(row.body)));
+  }
+
+  published(ids: string[]) {
+    const update = this.#db.prepare("UPDATE audit SET published = 1 WHERE id = ?");
+    for (const id of ids) update.run(id);
+  }
+
+  close() { this.#db.close(); }
+}

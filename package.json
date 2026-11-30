@@ -1,0 +1,22 @@
+{
+  "name": "foundry-vtt-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node service/server.ts",
+    "admin": "node service/admin.ts",
+    "test": "node --test",
+    "check": "tsc --noEmit && node --check module/foundry-mcp.mjs && node --check module/world.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "playwright": "1.65.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.1.0",
+    "typescript": "5.9.3"
+  }
+}
