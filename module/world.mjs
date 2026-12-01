@@ -1,4 +1,5 @@
 const MODULE = "foundry-mcp";
+const JOURNAL_FOLDER_ID = "FoundryMCPJrnl01";
 const NONE = 0;
 const OWNER = 3;
 const PLACEABLES = ["AmbientLight", "AmbientSound", "Drawing", "Level", "Note", "Region", "Tile", "Wall"];
@@ -299,7 +300,7 @@ async function edit({ uuid, tokenActor, expectedRevision, patch, artwork }) {
   return { checks: addChecks(doc), steps: [work("update", doc.documentName, doc, doc.parent, data, prepareChanges(doc, data))] };
 }
 
-async function create({ family, placeableType, parentUuid, data, sourceUuid, artwork, id, levelId }) {
+async function create({ family, placeableType, parentUuid, data, sourceUuid, artwork, mcpJournalFolder, id, levelId }) {
   const documentName = family === "placeable" ? placeableType : TYPES[family];
   if (!documentName || (family === "placeable" && !PLACEABLES.includes(documentName))) fail("INVALID_ARGUMENT", "Select a supported document type.");
   const parent = parentUuid ? await target(parentUuid) : null;
@@ -324,6 +325,15 @@ async function create({ family, placeableType, parentUuid, data, sourceUuid, art
     foundry.utils.mergeObject(payload, { _stats: { compendiumSource: source.uuid } });
   }
   if (parent?.documentName === "Actor") delete payload.folder;
+  if (mcpJournalFolder) {
+    if (documentName !== "JournalEntry" || Object.hasOwn(overrides, "folder")) {
+      fail("INVALID_ARGUMENT", "Choose the Foundry MCP folder only when creating a journal without a separate folder.");
+    }
+    if (!game.user.isGM) fail("FORBIDDEN", "Only a GM can file journals in the Foundry MCP folder.");
+    const folder = managedJournalFolder();
+    if (!folder) fail("AUDIT_UNAVAILABLE", "The Foundry MCP journal folder is unavailable.");
+    payload.folder = folder.id;
+  }
   if (documentName === "Actor" && source) payload.items = source.items.filter(visible).map(item => ({ ...readableData(item), _id: item.id }));
   if (documentName === "JournalEntry" && source) payload.pages = source.pages.filter(visible).map(page => readableData(page));
   if (family === "spell") payload.type = "spell";
@@ -439,32 +449,65 @@ async function plan({ operation, input }) {
   return plans[operation](input);
 }
 
+function isArchive(journal, kind, userId = null) {
+  const flag = journal.getFlag(MODULE, "internal");
+  if (flag?.kind !== kind) return false;
+  const ownership = journal.toObject().ownership ?? {};
+  if (Object.entries(ownership).some(([id, level]) => id !== userId && level > NONE && !game.users.get(id)?.isGM)) return false;
+  return kind === "log" || (flag.userId === userId && ownership[userId] === OWNER);
+}
+
 function archives(kind, userId = null) {
-  return game.journal.filter(journal => {
-    const flag = journal.getFlag(MODULE, "internal");
-    if (flag?.kind !== kind) return false;
-    const ownership = journal.toObject().ownership ?? {};
-    if (Object.entries(ownership).some(([id, level]) => id !== userId && level > NONE && !game.users.get(id)?.isGM)) return false;
-    return kind === "log" || (flag.userId === userId && ownership[userId] === OWNER);
-  }).sort((first, second) => first.id.localeCompare(second.id));
+  return game.journal.filter(journal => isArchive(journal, kind, userId))
+    .sort((first, second) => first.id.localeCompare(second.id));
 }
 
 function archive(kind, userId = null) { return archives(kind, userId)[0]; }
 
+function managedJournalFolder() {
+  return game.folders.find(folder => folder.type === "JournalEntry" && folder.getFlag(MODULE, "journalFolder") === true);
+}
+
+async function ensureManagedJournalFolder() {
+  const existing = managedJournalFolder();
+  if (existing) return existing;
+  const id = game.folders.has(JOURNAL_FOLDER_ID) ? foundry.utils.randomID() : JOURNAL_FOLDER_ID;
+  try {
+    return await CONFIG.Folder.documentClass.create({
+      _id: id, name: "Foundry MCP", type: "JournalEntry", flags: { [MODULE]: { journalFolder: true } }
+    }, { keepId: true });
+  } catch (error) {
+    const createdByAnotherSession = managedJournalFolder();
+    if (createdByAnotherSession) return createdByAnotherSession;
+    throw error;
+  }
+}
+
 async function provision({ userIds }) {
   if (!game.user.isGM) fail("FORBIDDEN", "A GM must provision the audit records.");
+  for (const userId of userIds) {
+    if (!game.users.has(userId)) fail("INVALID_ARGUMENT", "A configured user does not exist in this world.");
+  }
+  const folder = await ensureManagedJournalFolder();
+  if (!folder) fail("AUDIT_UNAVAILABLE", "The Foundry MCP journal folder could not be created.");
   const Class = CONFIG.JournalEntry.documentClass;
   if (!archive("log")) await Class.create({
-    name: "MCP Change Log", ownership: { default: NONE }, flags: { [MODULE]: { internal: { kind: "log" } } }
+    name: "MCP Change Log", folder: folder.id,
+    ownership: { default: NONE }, flags: { [MODULE]: { internal: { kind: "log" } } }
   });
   for (const userId of userIds) {
-    if (!game.users.has(userId)) fail("INVALID_ARGUMENT", "A configured test user does not exist in this world.");
     if (!archive("receipts", userId)) await Class.create({
-      name: `MCP receipts for ${game.users.get(userId).name}`, ownership: { default: NONE, [userId]: OWNER },
+      name: `MCP receipts for ${game.users.get(userId).name}`, folder: folder.id, ownership: { default: NONE, [userId]: OWNER },
       flags: { [MODULE]: { internal: { kind: "receipts", userId } } }
     });
   }
-  return true;
+  const moves = game.journal.contents.filter(journal => {
+    if (journal.folder?.id === folder.id) return false;
+    const flag = journal.getFlag(MODULE, "internal");
+    return isArchive(journal, "log") || (flag?.userId && isArchive(journal, "receipts", flag.userId));
+  }).map(journal => ({ _id: journal.id, folder: folder.id }));
+  if (moves.length) await Class.updateDocuments(moves);
+  return { folderId: folder.id };
 }
 
 function receipt({ receiptId }) {

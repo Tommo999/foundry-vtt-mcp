@@ -46,6 +46,8 @@ Issue a bearer credential with `docker compose exec mcp node service/admin.ts is
 
 In [MCP Inspector](https://github.com/modelcontextprotocol/inspector/blob/main/clients/cli/README.md), select **Streamable HTTP**, enter the endpoint, and configure the bearer credential. Connect, list tools, run `world_status`, then search for a journal entry with `search_records`. Return to Foundry to open **Game Settings → Configure Settings → Module Settings → Foundry MCP → Open Change Log**.
 
+The **Foundry MCP** folder in the Journal tab holds the Change Logs, receipt journals, and journals created by the acceptance and recovery scripts. The service files existing Change Logs and receipts there when it provisions the world. To file another new journal there explicitly, use `mcpJournalFolder: true` as a GM. Regular journal creation accepts the usual Foundry folder choice.
+
 ## Writes and recovery
 
 - Use exact UUIDs from search results and the revision returned by `read_record`. A journal page edit can patch `text.content` while preserving its other fields.

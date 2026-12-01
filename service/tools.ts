@@ -15,7 +15,9 @@ const tokenActor = z.boolean().optional().describe("Set only to edit the synthet
 const entry = {
   create: z.object({
     family, placeableType: z.enum(["AmbientLight", "AmbientSound", "Drawing", "Level", "Note", "Region", "Tile", "Wall"]).optional(),
-    parentUuid: uuid.optional(), sourceUuid: uuid.optional(), artwork: artwork.optional(), data: fields
+    parentUuid: uuid.optional(), sourceUuid: uuid.optional(), artwork: artwork.optional(),
+    mcpJournalFolder: z.boolean().optional().describe("File a new journal in the Foundry MCP folder. Requires a GM."),
+    data: fields
   }),
   patch: z.object({ uuid, tokenActor, expectedRevision: revision, patch: fields, artwork: artwork.optional() }),
   delete: z.object({ uuid, confirmation: z.string().regex(/^[0-9a-f]{64}$/) }),

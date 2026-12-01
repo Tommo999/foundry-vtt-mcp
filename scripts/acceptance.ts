@@ -51,7 +51,10 @@ try {
   assert.equal(world.worldId, process.env.FOUNDRY_MCP_WORLD ?? "mcp-disposable");
   console.log(`Connected to ${world.worldName}, Foundry ${world.coreVersion}, PF2e ${world.systemVersion}.`);
 
-  const journal = await create("journal", { name: `MCP acceptance ${run}` });
+  const journal = await create("journal", { name: `MCP acceptance ${run}` }, { mcpJournalFolder: true });
+  const filed = await read(journal.uuid);
+  assert.ok(filed.data.folder, "The acceptance journal was filed");
+  assert.equal((await read(`Folder.${filed.data.folder}`)).data.type, "JournalEntry");
   const page = await create("journal_page", { name: "First page", type: "text", text: { content: "<p>Original</p>", format: 1 } }, { parentUuid: journal.uuid });
   const second = await create("journal_page", { name: "Second page", type: "text", text: { content: "<p>Keep this</p>", format: 1 } }, { parentUuid: journal.uuid });
   const pages = await result("search_records", { family: "journal_page", parentUuid: journal.uuid });

@@ -40,14 +40,17 @@ try {
   assert.equal(status.worldId, process.env.FOUNDRY_MCP_WORLD ?? "mcp-disposable");
   assert.equal(status.gm, true);
   const identity = { worldId: status.worldId, userId: status.userId };
-  const fixture = await evaluate(async () => {
-    const journal = await globalThis.foundry.documents.JournalEntry.create({ name: "Live recovery fixture" });
+  const { folderId } = await raw<{ folderId: string }>("provision", { userIds: [identity.userId] });
+  assert.ok(folderId, "The Foundry MCP journal folder exists");
+  const fixture = await evaluate(async folderId => {
+    const journal = await globalThis.foundry.documents.JournalEntry.create({ name: "Live recovery fixture", folder: folderId });
+    if (journal.folder?.id !== folderId) throw new Error("The recovery journal was not filed.");
     const pages = await journal.createEmbeddedDocuments("JournalEntryPage", [
       { name: "First live recovery page", type: "text", text: { content: "<p>Before native write</p>", format: 1 } },
       { name: "Untouched second page", type: "text" }
     ]);
     return ["First live recovery page", "Untouched second page"].map(name => pages.find((entry: any) => entry.name === name).uuid);
-  });
+  }, folderId);
   let commits = 0;
   const world: World = {
     async call<T>(_identity, method, args) {
