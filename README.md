@@ -1,63 +1,72 @@
 # Foundry VTT MCP
 
-Prepare your Pathfinder 2e game in **Foundry Virtual Tabletop** from an AI chat. Ask your assistant to write an NPC’s backstory, equip them from a compendium, or place them on a scene. The assistant can check its work in Foundry, and the GM can review confirmed changes afterward.
+## Project introduction
 
-[What you can do](#what-you-can-do) · [Connect your Foundry world](#connect-your-foundry-world) · [Try your first request](#try-your-first-request) · [Extend the MCP](#extend-the-mcp)
+Foundry VTT MCP connects an AI assistant to your existing Pathfinder 2e world in Foundry Virtual Tabletop. MCP stands for Model Context Protocol, the way the assistant discovers and uses the project’s tools. The service uses a dedicated Foundry account, and its permissions determine what the assistant can see and change.
 
-> **Tested with Foundry 14.371 and Pathfinder 2e 8.7.2.** The quick-start connects to a world you already run.
+- Find or create NPCs, write their backstories, and equip them from the world or a visible compendium.
+- Organize journals, pages, and folders. Prepare scenes with tokens, lights, and other supported objects.
+- Assign PF2e spells to compatible spellcasting entries and prepare them in specific slots.
+- Browse, search, and view artwork. With shared storage and HTTPS configured, upload batches of images and move managed files.
+- Preview deletions and image moves, check the outcome of interrupted requests, and review confirmed changes in the GM Change Log.
 
-## What you can do
+## Installation
 
-| I want to… | What the MCP can do |
-| --- | --- |
-| Prepare NPCs and equipment | Find or create actors, write backstories on their sheets, and add equipment from the world or a visible compendium. |
-| Prepare spells | Assign a spell to a compatible PF2e spellcasting entry and prepare it in a specific slot. |
-| Organize campaign notes | Create and edit journals and pages, reorder pages, and organize records in Foundry folders. |
-| Set up an encounter | Create or edit scenes, place or move tokens, and manage scene objects such as walls, lights, tiles, and notes. |
-| Manage artwork | Browse, search, and preview images. With the optional HTTPS and shared-storage setup, upload images and preview and confirm moves. |
-| Review changes | Preview deletions, check whether a request succeeded after an interruption, and see confirmed changes in the GM Change Log. |
+You’ll need a running Pathfinder 2e world, permission to install modules, and Docker with Compose. The project was tested with Foundry 14.371 and Pathfinder 2e 8.7.2. The quick-start runs the MCP service alongside your existing Foundry installation.
 
-An **MCP client** is an AI app or testing tool that can connect to services through the Model Context Protocol. This project gives the client specific Foundry tools, such as searching for an actor or editing a journal. Foundry permissions come from the account you connect. [About MCP](https://modelcontextprotocol.io/docs/getting-started/intro)
-
-```mermaid
-flowchart LR
-    Client["AI app or MCP Inspector"] -->|Tool requests| Service["Foundry MCP service"]
-    Service -->|Dedicated Foundry account| World["Your existing Foundry world"]
-```
-
-## Connect your Foundry world
-
-You need a running Pathfinder 2e world, permission to install a Foundry module, and Docker. **Docker Compose** reads the supplied `compose.yaml` and starts the MCP service. On Windows, Docker Desktop includes Compose. On Linux, use Docker Engine with the Compose plugin. [Install Docker Compose](https://docs.docker.com/compose/install/)
-
-1. Download **foundry-mcp-quickstart.zip** from the [private GitHub releases](https://github.com/Tommo999/foundry-vtt-mcp-dev/releases) and unzip it. Follow the included [quick-start guide](quickstart/README.md) to enable the bundled Foundry module, create a dedicated Gamemaster account, and sign in to the private container registry.
-2. Copy `.env.example` to `.env`. In Foundry, open **Game Settings → Configure Settings → Module Settings → Foundry MCP → Copy MCP connection details** to get the URL, world ID, and user ID. Set `FOUNDRY_PASSWORD` to the dedicated user’s access key in `.env`.
-3. In a terminal opened in the quick-start folder, start the service and verify the connection.
+1. Download and extract `foundry-mcp-quickstart.zip` from the [private GitHub releases](https://github.com/Tommo999/foundry-vtt-mcp-dev/releases).
+2. Install the bundled Foundry module and enable it in your world. Create a dedicated Gamemaster account for the MCP service.
+3. Copy `.env.example` to `.env`. Use the module’s **Copy MCP connection details** menu to get `FOUNDRY_URL`, `FOUNDRY_WORLD_ID`, and `FOUNDRY_USER_ID`. Set `FOUNDRY_PASSWORD` to the dedicated account’s Foundry access key.
+4. Sign in to the private container registry as described in the installation guide. Open a terminal in the extracted folder and run the two commands below.
 
 ```console
 docker compose up -d
 docker compose exec mcp node service/admin.ts setup
 ```
 
-The setup command prints an MCP URL and an `Authorization` header after it connects to Foundry. Enter those in a client that supports **Streamable HTTP** with custom headers. The default URL is `http://127.0.0.1:18443/mcp`. Keep the token in the client’s private settings. If you want to check the tools before connecting an AI app, try [MCP Inspector](https://github.com/modelcontextprotocol/inspector#readme).
+The second command verifies the Foundry connection and prints the URL and authorization header for your MCP client. Select **Streamable HTTP** in the client, add the header, then try “Which Foundry world am I connected to?”
 
-The [quick-start guide](quickstart/README.md) explains which URL to use when Foundry and Docker run on the same computer. For HTTPS, image uploads, and troubleshooting, see the [operations guide](docs/operations.md).
+[Full installation instructions](quickstart/README.md) · [Troubleshooting, HTTPS, and shared artwork storage](docs/operations.md)
 
-## Try your first request
+## Tools
 
-Start with a read-only prompt in your connected AI app.
+These are the prompts you can type into a connected AI assistant. For a task that spans several steps, the assistant may look up a record or preview a change before calling the tool shown.
 
-> Which Foundry world am I connected to? List the journal entries I can see.
+### World, records, and spells
 
-When you’re ready to make a change, try this in the world you connected.
+| Tool | What it does | Example prompt |
+| --- | --- | --- |
+| `world_status` | Checks the connection and identifies the active world, system, and account. | “Which Foundry world and account am I connected to?” |
+| `search_records` | Finds visible world records and can search supported compendiums. | “Find a guard NPC in the world or a visible compendium.” |
+| `read_record` | Reads a specific record and its visible children, such as an actor’s owned items. | “Open Ralph’s actor sheet and list his equipment.” |
+| `create_record` | Creates a record or copies a supported source, such as an item from a compendium. | “Create an NPC named Mara, a gatehouse guard with a short backstory.” |
+| `patch_record` | Updates selected fields on an existing record. | “Update Mara’s backstory to mention her years on the river patrol.” |
+| `preview_delete` | Shows the record and any children or dependencies affected by deletion. | “Show me what would be removed if I deleted the Old Watch journal.” |
+| `delete_record` | Deletes the record after you confirm its preview. | “I’ve reviewed the preview. Delete the Old Watch journal.” |
+| `reorder_journal_pages` | Sets the order of all pages in a journal. | “In Gatehouse Watch, put Overview first, Patrol Route second, and Roster last. Those are its three pages.” |
+| `assign_spell` | Adds a spell to a compatible PF2e spellcasting entry. | “Assign Heal from the compendium to Mira’s divine spellcasting entry.” |
+| `prepare_spell` | Prepares an assigned spell in a specific PF2e slot. | “Prepare Heal in Mira’s first rank-1 spell slot.” |
 
-> Create a journal called “Gatehouse Watch” with one page describing who is on duty tonight. Read it back so I can check it.
+### Artwork
 
-In MCP Inspector you can call the same underlying tools directly. Start with `world_status` and `search_records`. To review confirmed changes, open **Game Settings → Configure Settings → Module Settings → Foundry MCP → Open Change Log** as a GM. The **Foundry MCP** folder in the Journal tab also holds the project’s change records.
+| Tool | What it does | Example prompt |
+| --- | --- | --- |
+| `browse_assets` | Lists visible folders and supported images in a Foundry Data folder. | “Show me the folders and images under `assets/portraits`.” |
+| `search_assets` | Searches visible folders and subfolders for matching image filenames. | “Find image files with ‘gatehouse’ in the filename.” |
+| `view_asset` | Opens a PNG, JPEG, GIF, or WebP image up to 4 MiB in a client that supports image results. | “Show me `assets/maps/gatehouse.webp`.” |
+| `start_asset_upload` | Creates a single-use HTTPS link for uploading up to 20 images to a managed folder. | “Give me an upload link for new portraits in `assets/mcp-managed/portraits`.” |
+| `preview_asset_move` | Checks whether a managed image is referenced in the active world or its destination already exists. | “Can I move `assets/mcp-managed/drafts/gatehouse.webp` to `assets/mcp-managed/maps`? Show me the preview.” |
+| `move_asset` | Moves a managed image after a GM confirms an eligible preview. | “Confirm the previewed move of `gatehouse.webp` to the managed maps folder.” |
 
-## Extend the MCP
+Image uploads require HTTPS and shared managed storage. Image moves require shared managed storage and a GM account. [Artwork setup and limits](docs/operations.md#artwork)
 
-- **For a one-off request**, combine existing tools. An assistant can find a guard in a compendium, create an NPC with a backstory, and place a token on a scene in the same workflow.
-- **For a new Foundry action**, add a focused operation to the in-world module and expose it through the MCP service. A PF2e action that needs specialized linked Strike handling is one example. The new operation can use the existing managed browser session and Foundry APIs.
-- **For repeated prep**, turn the workflow into a dedicated tool. An encounter builder could take a scene, a list of NPCs, and their placements in one call while using the existing permission checks, request tracking, and Change Log.
+### Batches and recovery
 
-[Operations and tool guide](docs/operations.md) · [Maintainer verification](ACCEPTANCE.md)
+| Tool | What it does | Example prompt |
+| --- | --- | --- |
+| `write_batch` | Runs up to 20 supported record changes in order and stops at the first failed or unresolved step. | “Create three separate journals named Rumours, Patrols, and Contacts in one batch.” |
+| `request_status` | Reports the outcome of each step or file in an earlier request. | “The portrait upload was interrupted. Which files succeeded in request `upload-portraits-01`?” |
+
+## Contributions
+
+Ideas, bug reports, documentation improvements, and code changes are welcome. Start with the [contribution guide](CONTRIBUTING.md) for local setup, testing, and what to include in a pull request.
