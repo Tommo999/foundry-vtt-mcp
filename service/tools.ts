@@ -60,6 +60,14 @@ const connection = withError(z.object({
   systemId: z.string().optional(), systemVersion: z.string().optional(), error: errorSchema.optional()
 }));
 
+function toolFailure(caught: unknown) {
+  const error = caught instanceof WorldError ? { code: caught.code, message: caught.message } :
+    { code: "INTERNAL", message: "The service could not complete the operation." };
+  if (!(caught instanceof WorldError)) console.error("Unhandled MCP operation failure", caught instanceof Error ? caught.name : "Unknown");
+  const structuredContent = { error };
+  return { isError: true, structuredContent, content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }] };
+}
+
 function wrap<Arguments>(handler: (args: Arguments) => Promise<unknown>) {
   return async (args: Arguments) => {
     try {
@@ -67,11 +75,7 @@ function wrap<Arguments>(handler: (args: Arguments) => Promise<unknown>) {
       const structuredContent = JSON.parse(serialized) as Record<string, unknown>;
       return { structuredContent, content: [{ type: "text" as const, text: serialized }] };
     } catch (caught) {
-      const error = caught instanceof WorldError ? { code: caught.code, message: caught.message } :
-        { code: "INTERNAL", message: "The service could not complete the operation." };
-      if (!(caught instanceof WorldError)) console.error("Unhandled MCP operation failure", caught instanceof Error ? caught.name : "Unknown");
-      const structuredContent = { error };
-      return { isError: true, structuredContent, content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }] };
+      return toolFailure(caught);
     }
   };
 }
@@ -89,6 +93,22 @@ export function buildTools(engine: Engine, identity: Identity) {
   server.registerTool("read_record", { description: "Read a visible record and its visible children by Foundry UUID.", inputSchema: z.object({ uuid, tokenActor }),
     outputSchema: withError(recordRef.extend({ data: fields, children: z.array(recordRef), active: z.boolean().optional(), linked: z.boolean().optional(), sourceActorUuid: uuid.nullable().optional() })),
     annotations: { readOnlyHint: true } }, wrap(args => engine.world.call(identity, "read", args)));
+  server.registerTool("view_asset", {
+    description: "Open an existing PNG, JPEG, GIF, or WebP image in Foundry Data for visual inspection. Use a relative path from a Foundry record or the File Picker. Requires file-browsing permission. Maximum 4 MiB.",
+    inputSchema: z.object({ path: z.string().min(1).max(1024) }),
+    outputSchema: withError(z.object({ path: z.string(), mimeType: z.string(), size: z.number().int().positive() })),
+    annotations: { readOnlyHint: true, openWorldHint: false }
+  }, async args => {
+    try {
+      const { data, ...metadata } = await engine.world.call<{ data: string; path: string; mimeType: string; size: number }>(identity, "viewAsset", args);
+      return {
+        structuredContent: { result: metadata },
+        content: [{ type: "text" as const, text: metadata.path }, { type: "image" as const, data, mimeType: metadata.mimeType }]
+      };
+    } catch (error) {
+      return toolFailure(error);
+    }
+  });
   server.registerTool("preview_delete", { description: "List the exact records affected by deletion. Show the preview to the user and get confirmation before deleting.", inputSchema: z.object({ uuid }),
     outputSchema: withError(z.object({ worldId: z.string(), target: recordRef, affected: z.array(recordRef), confirmation: z.string() })),
     annotations: { readOnlyHint: true } }, wrap(args => engine.preview(identity, args.uuid)));

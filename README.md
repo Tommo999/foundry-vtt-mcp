@@ -48,6 +48,8 @@ In [MCP Inspector](https://github.com/modelcontextprotocol/inspector/blob/main/c
 
 The **Foundry MCP** folder in the Journal tab holds the Change Logs, receipt journals, and journals created by the acceptance and recovery scripts. The service files existing Change Logs and receipts there when it provisions the world. To file another new journal there explicitly, use `mcpJournalFolder: true` as a GM. Regular journal creation accepts the usual Foundry folder choice.
 
+Use `view_asset` with a relative Foundry Data path such as `assets/town-map.webp` to inspect an existing image. The tool returns image content for clients that support MCP images and requires Foundry’s **Browse Files** permission. It supports PNG, JPEG, GIF, and WebP files up to 4 MiB.
+
 ## Writes and recovery
 
 - Use exact UUIDs from search results and the revision returned by `read_record`. A journal page edit can patch `text.content` while preserving its other fields.

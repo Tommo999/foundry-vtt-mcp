@@ -9,7 +9,7 @@
     "admin": "node service/admin.ts",
     "verify:journal-filing": "node scripts/verify-journal-filing.ts",
     "test": "node --test",
-    "check": "tsc --noEmit && node --check module/foundry-mcp.mjs && node --check module/world.mjs"
+    "check": "tsc --noEmit && node --check module/foundry-mcp.mjs && node --check module/world.mjs && node --check module/assets.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

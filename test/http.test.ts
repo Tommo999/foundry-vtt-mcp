@@ -67,6 +67,7 @@ test("an authenticated external MCP client discovers tools and sees an unavailab
       const { tools } = await client.listTools();
       assert.ok(tools.some(item => item.name === "patch_record" && item.outputSchema));
       assert.ok(tools.some(item => item.name === "preview_delete"));
+      assert.ok(tools.some(item => item.name === "view_asset" && item.annotations?.readOnlyHint));
       const result = await client.callTool({ name: "world_status", arguments: {} });
       assert.deepEqual(result.structuredContent, { result: {
         available: false, ...identity, error: { code: "WORLD_UNAVAILABLE", message: "This Foundry identity has no managed session." }

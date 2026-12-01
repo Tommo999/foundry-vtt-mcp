@@ -1,3 +1,5 @@
+import { viewAsset } from "./assets.mjs";
+
 const MODULE = "foundry-mcp";
 const JOURNAL_FOLDER_ID = "FoundryMCPJrnl01";
 const NONE = 0;
@@ -598,4 +600,4 @@ async function auditList() {
     .sort((first, second) => second.at.localeCompare(first.at));
 }
 
-export const worldMethods = { status, search, read, plan, commit, receipt, recover, provision, auditPublish, auditList };
+export const worldMethods = { status, search, read, viewAsset, plan, commit, receipt, recover, provision, auditPublish, auditList };
