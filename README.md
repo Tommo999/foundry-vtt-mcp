@@ -1,71 +1,149 @@
 # Foundry VTT MCP
 
-A self-hosted MCP service for managing a Pathfinder Second Edition world in Foundry VTT. The service uses the official MCP TypeScript SDK and a host-managed Chromium session for each configured Foundry user. The in-world Foundry MCP module applies document changes and provides the GM's Change Log.
+Prepare your Pathfinder 2e game in **Foundry Virtual Tabletop** from an AI chat. Ask your assistant to write an NPC’s backstory, equip them from a compendium, or place them on a scene. The assistant can check its work in Foundry, and the GM can review confirmed changes afterward.
 
-## Test stack
+[What you can do](#what-you-can-do) · [Set up a test world](#set-up-a-test-world) · [Try your first request](#try-your-first-request) · [Extend the MCP](#extend-the-mcp)
 
-The Compose project is named `foundry-mcp-test`. Its default Windows data root is `E:\Volumes\foundry-mcp-test`. The Foundry UI is bound to `http://127.0.0.1:18000`. Pin Foundry to 14.371 and PF2e to 8.7.2 for acceptance.
+> **Tested with Foundry 14.371 and Pathfinder 2e 8.7.2.** The setup below creates a separate Foundry instance and test world.
 
-1. Create the `foundry`, `foundry\Data\modules`, `mcp`, and `profiles` subfolders under the test root. On another host set `TEST_DATA_ROOT` to its own fresh directory.
-2. Put the official Foundry Node.js installer ZIP at `foundry/container_cache/foundryvtt-14.371.zip`. Start Foundry with `docker compose up -d foundry`. Activate the test instance as the license owner and set a Setup admin password. If it shares a license with a live Foundry server, keep the test instance accessible only to the license owner.
-3. Install [PF2e 8.7.2](https://github.com/foundryvtt/pf2e/releases/tag/pf2e-8.7.2). Create a disposable world, launch it, and enable **Foundry MCP** under **Manage Modules**. Compose mounts the module source in the test instance. For other deployments copy the contents of `module/` into the Foundry data directory at `Data/modules/foundry-mcp`.
-4. In Foundry create a managed GM user and a separate limited user, each with a unique access key. Use a separate GM account for reviewing the world in a regular browser because Foundry permits one active session per user. The world ID is its setup identifier. Find user IDs in the console of the disposable GM world with `game.users.map(({id, name}) => ({id, name}))`.
-5. Create `mcp/identities.json` under the test root using the example below. Restrict access to the directory to the host operator. The file contains Foundry access keys and the browser state directory contains active session credentials.
+## What you can do
+
+| I want to… | What the MCP can do |
+| --- | --- |
+| Prepare NPCs and equipment | Find or create actors, write backstories on their sheets, and add equipment from the world or a visible compendium. |
+| Prepare spells | Assign a spell to a compatible PF2e spellcasting entry and prepare it in a specific slot. |
+| Organize campaign notes | Create and edit journals and pages, reorder pages, and organize records in Foundry folders. |
+| Set up an encounter | Create or edit scenes, place or move tokens, and manage scene objects such as walls, lights, tiles, and notes. |
+| Manage artwork | Browse, search, and preview images. Upload a batch from your browser over HTTPS. GMs can preview and confirm moves within the managed image folder. |
+| Review changes | Preview deletions, check whether a request succeeded after an interruption, and see confirmed changes in the GM Change Log. |
+
+An **MCP client** is an AI app or testing tool that can connect to services through the Model Context Protocol. This project provides the service that gives the client specific Foundry tools, such as searching for an actor or editing a journal. Foundry permissions are checked using the account you connect. [About MCP](https://modelcontextprotocol.io/docs/getting-started/intro)
+
+```mermaid
+flowchart LR
+    Client["AI app or MCP Inspector"] -->|Tool requests| Service["Foundry MCP service"]
+    Service -->|Dedicated Foundry account| World["Your Foundry world"]
+```
+
+**Docker** runs Foundry and the MCP service in containers, which are isolated environments for the two apps. **Docker Compose** reads the included `compose.yaml` and starts them together. Your data is kept separately so you can stop and restart the apps. [Docker Compose overview](https://docs.docker.com/compose/install/)
+
+## Set up a test world
+
+### 1. Get the project and check Docker
+
+- Install and open **Docker Desktop**, which includes Compose. On Linux you can also use Docker Engine with the Compose plugin. [Install Docker Compose](https://docs.docker.com/compose/install/)
+- Download the project from GitHub using **Code → Download ZIP** and extract it, or clone the repository with Git. Open a terminal in the project folder, where you can see `compose.yaml`.
+- Have your Foundry license and the **Node.js ZIP for Foundry 14.371** ready. Download it from **Purchased Licenses** in your Foundry account. If a live server already uses this license, keep the test instance accessible only to the license owner. [Foundry installation guide](https://foundryvtt.com/article/installation/) · [Foundry licensing FAQ](https://foundryvtt.com/article/faq/#license-questions)
+
+```console
+docker compose version
+```
+
+### 2. Choose a folder for test data
+
+Create a new folder outside the project, separate from any existing Foundry data. Add the following folders using your file manager. Put the downloaded ZIP in `container_cache` and keep it zipped.
+
+```text
+foundry-mcp-data/
+├── foundry/
+│   ├── container_cache/
+│   │   └── foundryvtt-14.371.zip
+│   └── Data/
+│       └── modules/
+├── mcp/
+└── profiles/
+```
+
+In the project folder, create a plain text file named `.env` beside `compose.yaml`. Replace the example path with the full path of your new data folder. On Windows, use forward slashes in this file. The second setting enables a same-computer connection for your first test.
+
+```dotenv
+TEST_DATA_ROOT="C:/Users/you/foundry-mcp-data"
+MCP_LOCAL_HTTP=1
+```
+
+### 3. Start Foundry and create the accounts
+
+```console
+docker compose up -d foundry
+```
+
+1. Open [Foundry Setup on your computer](http://127.0.0.1:18000), activate your license, and set a Setup admin password.
+2. In **Game Systems → Install System**, paste the address of the [Pathfinder 2e 8.7.2 manifest](https://github.com/foundryvtt/pf2e/releases/download/pf2e-8.7.2/system.json) into the **Manifest URL** field and install it.
+3. Under **Game Worlds → Create World**, select Pathfinder 2e and set the World ID to `mcp-disposable`. Launch the world and enable **Foundry MCP** under **Game Settings → Manage Modules**. Compose makes the module available from this repository.
+4. Under **Game Settings → User Management**, add a dedicated GM user for the MCP and give it a unique Foundry access key. Use a separate GM account for your regular browser so the two sessions can stay connected.
+5. While signed in to the world as your regular GM, open your browser’s developer tools and switch to the **Console** tab. Run the command below, find the managed GM by name, and copy its `id`.
+
+```js
+game.users.map(({ id, name }) => ({ id, name }))
+```
+
+### 4. Connect an MCP client
+
+Save the following as `mcp/identities.json` under your **data folder**. Replace the two placeholder values with the managed GM’s user ID and Foundry access key. If you picked a different world ID, replace `mcp-disposable` here and in the next command.
 
 ```json
 {
   "identities": [
     {
       "worldId": "mcp-disposable",
-      "userId": "REPLACE_WITH_ID1",
-      "accessKey": "REPLACE_WITH_GM_KEY",
+      "userId": "REPLACE_WITH_GM_USER_ID",
+      "accessKey": "REPLACE_WITH_GM_ACCESS_KEY",
       "auditGm": true
-    },
-    {
-      "worldId": "mcp-disposable",
-      "userId": "REPLACE_WITH_ID2",
-      "accessKey": "REPLACE_WITH_PLAYER_KEY"
     }
   ]
 }
 ```
 
-The Windows `E:` drive on the test host uses exFAT. The dedicated Docker volumes `test-config`, `test-worlds`, and `test-systems` hold Foundry files that require Linux file-lock semantics, including the installed PF2e compendiums. The host mount holds the installer cache, regular Foundry data, and the sidecar's state and profiles. Stop the stack using `docker compose --profile mcp stop` to preserve its data.
+In the terminal, run these commands from the project folder. Replace `REPLACE_WITH_GM_USER_ID` with the same ID you entered in the file.
 
-Set the disposable world as Foundry's default world if it should open automatically when the test container starts.
+```console
+docker compose --profile mcp up -d --build
+docker compose exec mcp node service/admin.ts issue mcp-disposable REPLACE_WITH_GM_USER_ID
+```
 
-## Connect a client
+The second command prints an **MCP token**, the credential your client uses to connect. Keep it in the client’s private settings. Your Foundry access key stays in `identities.json`.
 
-For use from a second computer, put a trusted TLS certificate and its private key at `mcp/tls.crt` and `mcp/tls.key` under the test root. Set `MCP_BIND_IP` to the host's LAN or VPN address and `MCP_ALLOWED_HOSTS` to the exact client-facing name and port, for example `foundry-test.example.internal:18443`. If your client sends an Origin header, include it explicitly in `MCP_ALLOWED_ORIGINS`. Run `docker compose --profile mcp up -d --build` to install the shared asset mount and start both services.
+Set up the connection in an MCP client that accepts custom authorization headers over **Streamable HTTP**. For a quick test, you can use **MCP Inspector** on the same computer. With a supported version of Node.js installed, run `npx @modelcontextprotocol/inspector` and open the local page printed in the terminal. [MCP Inspector setup](https://github.com/modelcontextprotocol/inspector#readme)
 
-For a loopback-only check, set `MCP_LOCAL_HTTP=1` and retain `MCP_BIND_IP=127.0.0.1`. Set the corresponding host environment variables before running Compose. The client endpoint is `http://127.0.0.1:18443/mcp` for loopback HTTP, or `https://<host>:18443/mcp` for the private HTTPS endpoint.
+| Connection setting | Value |
+| --- | --- |
+| Transport | Streamable HTTP |
+| Server URL | `http://127.0.0.1:18443/mcp` |
+| HTTP header | `Authorization` |
+| Header value | `Bearer YOUR_MCP_TOKEN` |
 
-Managed browsers use Foundry's client-only No Canvas setting so they can run on a headless host. GMs can manage scene documents without an active canvas. For limited accounts, token discovery requires ownership when the managed client cannot evaluate canvas visibility.
+Keep the world open and run `world_status` in the client. A successful connection reports `available: true`, your world ID, and `systemId: pf2e`. This local connection works for record changes and image browsing. For browser uploads or a client on another machine, follow the [HTTPS setup](docs/operations.md#switch-to-https).
 
-Issue a bearer credential with `docker compose exec mcp node service/admin.ts issue WORLD_ID USER_ID`. Store the printed value in the client's private configuration and send it as the Bearer value in the Authorization header. Revoke a user's MCP credentials with `docker compose exec mcp node service/admin.ts revoke WORLD_ID USER_ID`. Restart the sidecar after changing managed identities.
+## Try your first request
 
-In [MCP Inspector](https://github.com/modelcontextprotocol/inspector/blob/main/clients/cli/README.md), select **Streamable HTTP**, enter the endpoint, and configure the bearer credential. Connect, list tools, run `world_status`, then search for a journal entry with `search_records`. Return to Foundry to open **Game Settings → Configure Settings → Module Settings → Foundry MCP → Open Change Log**.
+Start with a read-only prompt in your connected AI app.
 
-The **Foundry MCP** folder in the Journal tab holds the Change Logs, receipt journals, and journals created by the acceptance and recovery scripts. The service files existing Change Logs and receipts there when it provisions the world. To file another new journal there explicitly, use `mcpJournalFolder: true` as a GM. Regular journal creation accepts the usual Foundry folder choice.
+> Which Foundry world am I connected to? List the journal entries I can see.
 
-## Assets
+Then try a write in the test world.
 
-- `browse_assets` lists folders and supported images for a Foundry Data folder. Continue with `nextOffset`. `search_assets` searches image filenames recursively, ignoring case. Keep the same folder and query when passing back `nextCursor`. A page can have zero matches and still have a cursor.
-- `view_asset` opens an image by its relative Data path, such as `assets/town-map.webp`. The tool returns image content for clients that support MCP images. All three tools require Foundry’s **Browse Files** permission and use the Foundry File Picker. Supported formats are PNG, JPEG, GIF, and WebP. Images opened with `view_asset` can be up to 4 MiB.
-- `start_asset_upload` takes a destination folder under `assets/mcp-managed` and a new `requestId`. Give the returned HTTPS link to the uploader. It expires after ten minutes and accepts one selection of up to 20 files, with 4 MiB per image and 40 MiB combined. The browser sends file bytes directly to the sidecar. The page and `request_status` report results per file, including duplicate names and unsupported formats. Confirmed files are retained if another file fails. Uploads require Foundry’s **Browse Files** and **Upload New Files** permissions.
-- To move a managed image, call `preview_asset_move` with its source path and a destination folder. A GM can then pass the preview’s `confirmation` to `move_asset` with the same paths and a new `requestId`. Both tools check for collisions and references in the active world, including embedded document fields, HTML and wildcard token paths. Compendiums and other worlds aren't scanned. Reserve managed files for the configured world.
+> Create a journal called “Gatehouse Watch” with one page describing who is on duty tonight. Read it back so I can check it.
 
-Confirmed uploads and moves go to the GM Change Log in the **Foundry MCP** Journal folder. The Linux Docker volume `test-assets` stores the files. The sidecar mounts the full volume at `ASSET_STORE_ROOT` and Foundry mounts only its `files` subdirectory at `Data/assets/mcp-managed`, read-only. The `stage` subdirectory holds private, temporary uploads. Back up the volume alongside Foundry and MCP state. If you already use the `assets/mcp-managed` path, choose a fresh deployment Data directory or migrate those files before mounting.
+In MCP Inspector you can call the same underlying tools directly. Start with `world_status` and `search_records`. For more examples, see the [tool guide](docs/operations.md#tool-guide).
 
-## Writes and recovery
+To review confirmed changes, open **Game Settings → Configure Settings → Module Settings → Foundry MCP → Open Change Log** as a GM. The **Foundry MCP** folder in the Journal tab also holds the project’s change records.
 
-- Use exact UUIDs from search results and the revision returned by `read_record`. A journal page edit can patch `text.content` while preserving its other fields.
-- Give every write a new `requestId`. After a timeout use `request_status` or repeat the original call with the same ID and input. A confirmed step has a saved result. An unknown step needs reconciliation. A rejected or not-run step did not reach a confirmed mutation. Batch processing stops after the first failed or unresolved step.
-- If a durable receipt confirms a write but later changes prevent direct readback of its original values, the Change Log identifies the sealed field values as planned. Replay returns outcome and currently visible target identifiers.
-- Before deleting a record, present `preview_delete` to the operator and use its confirmation in `delete_record` after the operator approves. Re-preview if the impact changes. Confirmed deletions remain in the Change Log.
-- If `world_status` says unavailable, open the configured PF2e world, confirm the module is enabled, and verify that the dedicated account can join. The service reopens a lost managed session when a later tool call needs it.
-- A linked token's actor is the underlying world Actor. Use `tokenActor: true` with an unlinked token UUID for token-specific actor edits. Select an owned spellcasting entry when assigning a spell, then prepare a slot separately. A macro write stores its command.
+### When something doesn’t connect
 
-## Development
+| What you see | What to check |
+| --- | --- |
+| Docker says it cannot connect to the engine | Open Docker Desktop or start Docker Engine, then run `docker compose version` and `docker compose ps`. |
+| Foundry Setup does not open | Run `docker compose logs --tail=40 foundry`. Check the ZIP’s name and location and verify that port `18000` is free. |
+| The MCP client returns `401` | Use the token printed by the `issue` command. The header value starts with `Bearer` and a space. |
+| `world_status` reports the world is unavailable | Launch the test world, confirm the module is enabled, and verify that the saved user ID and access key match the dedicated account. |
+| The browser upload link is unavailable | Use the [HTTPS setup](docs/operations.md#switch-to-https) and make sure the account has Foundry’s **Browse Files** and **Upload New Files** permissions. |
 
-Use Node 24 and pnpm 11.25.0. Run `pnpm install --frozen-lockfile`, `pnpm check`, and `pnpm test`. The tests exercise the SQLite ledger, authenticated HTTP tool discovery, and request recovery. The [acceptance checklist](ACCEPTANCE.md) records the live Foundry cases and how to repeat them.
+To turn off the test stack while keeping its data, run `docker compose --profile mcp stop` from the project folder.
+
+## Extend the MCP
+
+- **For a one-off request**, combine existing tools. An assistant can find a guard in a compendium, create an NPC with a backstory, and place a token on a scene in the same workflow.
+- **For a new Foundry action**, add a focused operation to the in-world module and expose it through the MCP service. A PF2e action that needs specialized linked Strike handling is one example. The new operation can use the existing managed browser session and Foundry APIs.
+- **For repeated prep**, turn the workflow into a dedicated tool. An encounter builder could take a scene, a list of NPCs, and their placements in one call while using the existing permission checks, request tracking, and Change Log.
+
+[Operations and tool guide](docs/operations.md) · [Live verification checklist](ACCEPTANCE.md)
