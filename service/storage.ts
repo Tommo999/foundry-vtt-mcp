@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { AssetJob } from "./assets.ts";
 
 export type Identity = { worldId: string; userId: string };
 export type Change = { field: string; before: unknown; after: unknown };
@@ -54,6 +55,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS audit (
         id TEXT PRIMARY KEY, worldId TEXT NOT NULL, body TEXT NOT NULL, published INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS asset_jobs (
+        worldId TEXT NOT NULL, userId TEXT NOT NULL, requestId TEXT NOT NULL, id TEXT NOT NULL UNIQUE, body TEXT NOT NULL,
+        PRIMARY KEY (worldId, userId, requestId)
+      );
     `);
     this.#db.prepare("INSERT OR IGNORE INTO config VALUES ('receipt-key', ?)").run(randomBytes(32).toString("hex"));
   }
@@ -101,6 +106,44 @@ export class Store {
       this.#db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  getAsset(identity: Identity, requestId: string): AssetJob | undefined {
+    const row = this.#db.prepare("SELECT body FROM asset_jobs WHERE worldId = ? AND userId = ? AND requestId = ?")
+      .get(identity.worldId, identity.userId, requestId);
+    return row && JSON.parse(String(row.body));
+  }
+
+  assetById(id: string): AssetJob | undefined {
+    const row = this.#db.prepare("SELECT body FROM asset_jobs WHERE id = ?").get(id);
+    return row && JSON.parse(String(row.body));
+  }
+
+  saveAsset(job: AssetJob, audit?: Audit) {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      this.#db.prepare(`
+        INSERT INTO asset_jobs VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(worldId, userId, requestId) DO UPDATE SET body = excluded.body
+      `).run(job.worldId, job.userId, job.requestId, job.id, JSON.stringify(job));
+      if (audit) this.#db.prepare("INSERT OR IGNORE INTO audit (id, worldId, body) VALUES (?, ?, ?)")
+        .run(audit.id, audit.worldId, JSON.stringify(audit));
+      this.#db.exec("COMMIT");
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  pendingAssets(now: number): AssetJob[] {
+    return this.#db.prepare(`
+      SELECT body FROM asset_jobs WHERE EXISTS (
+        SELECT 1 FROM json_each(asset_jobs.body, '$.files')
+        WHERE json_extract(value, '$.phase') IN ('receiving', 'ready', 'rollback')
+           OR (json_extract(value, '$.phase') = 'queued' AND json_extract(asset_jobs.body, '$.expires') <= ?)
+           OR (json_extract(value, '$.phase') = 'rejected' AND json_extract(value, '$.stage') IS NOT NULL)
+      ) ORDER BY COALESCE(json_extract(body, '$.checkedAt'), 0), rowid LIMIT 10
+    `).all(now).map(row => JSON.parse(String(row.body)));
   }
 
   pending(worldId: string): Request[] {

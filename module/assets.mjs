@@ -1,46 +1,149 @@
-const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
-const MIME_TYPES = {
-  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp"
-};
+import { MAX_IMAGE_BYTES, dataPath, imageMime, matchesImage } from "./image-format.mjs";
 
 function fail(code, message) {
   throw Object.assign(new Error(message), { code });
 }
 
-function dataPath(path) {
-  if (typeof path !== "string") return null;
-  try {
-    const segments = path.split("/").map(segment => decodeURIComponent(segment));
-    if (segments.some(segment => !segment || segment.startsWith(".") || /[\x00-\x1f\x7f%/\\:#?]/.test(segment))) return null;
-    return segments;
-  } catch { return null; }
+function requireBrowse() {
+  if (!game.user.hasPermission("FILES_BROWSE")) fail("FORBIDDEN", "This Foundry user cannot browse files.");
 }
 
-function matchesImage(bytes, mimeType) {
-  const startsWith = (signature, offset = 0) => signature.every((byte, index) => bytes[offset + index] === byte);
-  switch (mimeType) {
-    case "image/png": return startsWith([137, 80, 78, 71, 13, 10, 26, 10]);
-    case "image/jpeg": return startsWith([255, 216, 255]);
-    case "image/gif": return startsWith([71, 73, 70, 56]) && [55, 57].includes(bytes[4]) && bytes[5] === 97;
-    case "image/webp": return startsWith([82, 73, 70, 70]) && startsWith([87, 69, 66, 80], 8);
-    default: return false;
+async function directory(folder) {
+  const listing = await foundry.applications.apps.FilePicker.browse("data", folder);
+  const limited = !game.user.isGM;
+  if (listing.private && limited) return { folders: [], files: [], hidden: true };
+  const parent = folder ? folder.split("/").map(decodeURIComponent).join("/") + "/" : "";
+  const paths = entries => [...new Set((entries ?? []).map(path => dataPath(path)?.join("/"))
+    .filter(path => path?.startsWith(parent) && !path.slice(parent.length).includes("/")))].sort();
+  const privateDirs = new Set(limited ? paths(listing.privateDirs) : []);
+  return { folders: paths(listing.dirs).filter(path => !privateDirs.has(path)), files: paths(listing.files), hidden: false };
+}
+
+export async function browseAssets({ folder = "", offset = 0, limit = 50 }) {
+  requireBrowse();
+  const path = folder === "" ? [] : dataPath(folder);
+  if (!path) fail("INVALID_ARGUMENT", "Use a relative Foundry Data folder.");
+  const encoded = path.map(encodeURIComponent).join("/");
+  await requireVisibleFolder(encoded);
+  const { folders, files } = await directory(encoded);
+  const entries = [...folders.map(path => ({ path, kind: "folder" })),
+    ...files.filter(imageMime).map(path => ({ path, kind: "image", mimeType: imageMime(path) }))];
+  return { entries: entries.slice(offset, offset + limit), nextOffset: offset + limit < entries.length ? offset + limit : null };
+}
+
+export async function searchAssets({ folder = "", query, cursor, limit = 50 }) {
+  requireBrowse();
+  const root = folder === "" ? [] : dataPath(folder);
+  if (!root) fail("INVALID_ARGUMENT", "Use a relative Foundry Data folder.");
+  await requireVisibleFolder(root.map(encodeURIComponent).join("/"));
+  const position = cursor?.folder ? dataPath(cursor.folder) : [];
+  if (!position || (cursor && root.some((segment, i) => segment !== position[i]))) fail("INVALID_ARGUMENT", "Use the search cursor returned for this folder.");
+  const stack = [root];
+  const results = [];
+  const term = query.toLowerCase();
+  let visited = 0;
+  while (stack.length) {
+    const current = stack.pop();
+    const diverges = current.findIndex((segment, i) => segment !== position[i]);
+    if (cursor && diverges >= 0 && position[diverges] !== undefined && current[diverges] < position[diverges]) continue;
+    const ancestor = cursor && diverges === -1 && current.length < position.length;
+    const path = current.join("/");
+    if (!ancestor && visited >= 100) return { entries: results, nextCursor: { folder: path, offset: 0 } };
+    const { folders, files } = await directory(current.map(encodeURIComponent).join("/"));
+    // Reverse the stack insertion order so sibling folders are searched in lexical order.
+    for (const child of folders.reverse()) stack.push(child.split("/"));
+    if (ancestor) continue;
+    visited++;
+    for (let i = cursor && cursor.folder === path ? cursor.offset : 0; i < files.length; i++) {
+      const path = files[i];
+      const mimeType = imageMime(path);
+      if (mimeType && path.split("/").at(-1).toLowerCase().includes(term)) {
+        if (results.length === limit) return { entries: results, nextCursor: { folder: current.join("/"), offset: i } };
+        results.push({ path, mimeType });
+      }
+    }
   }
+  return { entries: results, nextCursor: null };
+}
+
+async function requireVisibleFolder(folder) {
+  if (game.user.isGM || !folder) return;
+  // Verify each parent listing. Foundry can return an empty listing for a private leaf.
+  const segments = folder.split("/");
+  for (let i = 0; i < segments.length; i++) {
+    const prefix = segments.slice(0, i + 1);
+    const { folders } = await directory(prefix.slice(0, -1).join("/"));
+    if (!folders.includes(prefix.map(decodeURIComponent).join("/"))) fail("NOT_FOUND", "The folder is unavailable in Foundry Data.");
+  }
+}
+
+export async function assetAuthority({ move = false, folder } = {}) {
+  requireBrowse();
+  if (!game.user.hasPermission("FILES_UPLOAD") || (move && game.user.role !== CONST.USER_ROLES.GAMEMASTER)) {
+    fail("FORBIDDEN", move ? "Only a GM can move managed assets." : "This Foundry user cannot upload files.");
+  }
+  if (folder && !game.user.isGM) {
+    const encoded = dataPath(folder).map(encodeURIComponent).join("/");
+    try {
+      await requireVisibleFolder(encoded);
+      if ((await directory(encoded)).hidden) fail("NOT_FOUND", "The folder is unavailable.");
+    } catch (error) {
+      if (error.code !== "NOT_FOUND") throw error;
+      fail("FORBIDDEN", "This Foundry user cannot upload to that folder.");
+    }
+  }
+  return { userName: game.user.name };
+}
+
+export async function assetReferences({ path }) {
+  await assetAuthority({ move: true });
+  function references(value) {
+    if (typeof value === "string") {
+      let decoded = value;
+      try { decoded = decodeURIComponent(value); } catch { /* Keep the original string. */ }
+      const quoted = [...value.matchAll(/=(?:"([^"]*)"|'([^']*)')/g)]
+        .map(match => (match[1] ?? match[2]).replace(/&(?:amp|apos|quot|#39|#34);/g, entity =>
+          ({ "&amp;": "&", "&apos;": "'", "&quot;": '"', "&#39;": "'", "&#34;": '"' })[entity]))
+        .map(candidate => { try { return decodeURIComponent(candidate); } catch { return candidate; } });
+      const candidates = [decoded, ...quoted, ...decoded.split(/[\s"'<>()[\]]+/)].map(candidate => {
+        const prefix = candidate.indexOf("assets/mcp-managed/");
+        return prefix >= 0 && (prefix === 0 || candidate[prefix - 1] === "/") ? candidate.slice(prefix) : candidate;
+      });
+      return candidates.some(candidate => {
+        if (candidate === path || candidate.startsWith(path + "?") || candidate.startsWith(path + "#")) return true;
+        if (!candidate.startsWith("assets/mcp-managed/")) return false;
+        // A static prefix is sufficient to rule out a wildcard reference, including brace or bracket patterns.
+        const wildcard = candidate.search(/[?*{\[]/);
+        return wildcard >= 0 && path.startsWith(candidate.slice(0, wildcard));
+      });
+    }
+    return Boolean(value && typeof value === "object" && Object.values(value).some(references));
+  }
+  const matches = [];
+  for (const collection of game.collections.values()) {
+    for (const doc of collection?.contents ?? []) {
+      if (!doc.toObject || doc.getFlag?.("foundry-mcp", "internal") || !references(doc.toObject())) continue;
+      matches.push({ uuid: doc.uuid, name: doc.name, documentName: doc.documentName });
+      if (matches.length === 50) return matches;
+    }
+  }
+  return matches;
 }
 
 export async function viewAsset({ path }) {
-  if (!game.user.hasPermission("FILES_BROWSE")) fail("FORBIDDEN", "This Foundry user cannot browse files.");
+  requireBrowse();
   const segments = dataPath(path);
   if (!segments) fail("INVALID_ARGUMENT", "Use a relative Foundry Data image path.");
-  const extension = segments.at(-1).split(".").at(-1).toLowerCase();
-  if (!Object.hasOwn(MIME_TYPES, extension) || !segments.at(-1).includes(".")) {
+  const mimeType = imageMime(segments.at(-1));
+  if (!mimeType) {
     fail("INVALID_ARGUMENT", "Use a PNG, JPEG, GIF, or WebP image.");
   }
-  const mimeType = MIME_TYPES[extension];
   const canonical = segments.join("/");
   const encoded = segments.map(encodeURIComponent);
   const folder = encoded.slice(0, -1).join("/");
-  const listing = await foundry.applications.apps.FilePicker.browse("data", folder);
-  if (!listing.files.some(file => dataPath(file)?.join("/") === canonical)) {
+  await requireVisibleFolder(folder);
+  const { files } = await directory(folder);
+  if (!files.includes(canonical)) {
     fail("NOT_FOUND", "The image is unavailable in Foundry Data.");
   }
 

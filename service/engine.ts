@@ -20,7 +20,7 @@ export class Engine {
 
   constructor(store: Store, world: World) { this.store = store; this.world = world; }
 
-  #serial<T>(worldId: string, fn: () => Promise<T>) {
+  runSerialized<T>(worldId: string, fn: () => Promise<T>) {
     const previous = this.#queue.get(worldId) ?? Promise.resolve();
     const run = previous.then(fn);
     const tail = run.catch(() => {});
@@ -65,6 +65,10 @@ export class Engine {
       console.error(`Change Log publication pending for world ${worldId}.`);
     }
   }
+
+  async ensureAssetAudit(worldId: string) { await this.#provision(worldId); }
+
+  async publishAssetAudit(worldId: string) { await this.#publish(worldId); }
 
   #finish(request: Request, step: Step, results: Result[]) {
     step.state = "confirmed";
@@ -128,7 +132,7 @@ export class Engine {
   }
 
   requestStatus(identity: Identity, requestId: string) {
-    return this.#serial(identity.worldId, async () => {
+    return this.runSerialized(identity.worldId, async () => {
       const request = this.store.get(identity, requestId);
       if (!request) throw new WorldError("NOT_FOUND", "This request ID was not found for the current user and world.");
       await this.#recover(request);
@@ -138,8 +142,9 @@ export class Engine {
   }
 
   mutate(identity: Identity, requestId: string, mutations: Mutation[]) {
-    return this.#serial(identity.worldId, async () => {
+    return this.runSerialized(identity.worldId, async () => {
       const key: Ask = { ...identity, requestId };
+      if (this.store.getAsset(identity, requestId)) throw new WorldError("REQUEST_ID_REUSED", "Use a new request ID for different input.");
       const hash = digest(mutations);
       const existing = this.store.get(identity, requestId);
       if (existing) {
@@ -187,7 +192,7 @@ export class Engine {
   }
 
   async reconcile() {
-    await Promise.all(this.world.worlds().map(worldId => this.#serial(worldId, async () => {
+    await Promise.all(this.world.worlds().map(worldId => this.runSerialized(worldId, async () => {
       for (const request of this.store.pending(worldId)) await this.#recover(request);
       await this.#publish(worldId);
     })));

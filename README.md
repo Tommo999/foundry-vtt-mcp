@@ -36,7 +36,7 @@ Set the disposable world as Foundry's default world if it should open automatica
 
 ## Connect a client
 
-For use from a second computer, put a trusted TLS certificate and its private key at `mcp/tls.crt` and `mcp/tls.key` under the test root. Set `MCP_BIND_IP` to the host's LAN or VPN address and `MCP_ALLOWED_HOSTS` to the exact client-facing name and port, for example `foundry-test.example.internal:18443`. If your client sends an Origin header, include it explicitly in `MCP_ALLOWED_ORIGINS`. Start the sidecar with `docker compose --profile mcp up -d --build mcp`.
+For use from a second computer, put a trusted TLS certificate and its private key at `mcp/tls.crt` and `mcp/tls.key` under the test root. Set `MCP_BIND_IP` to the host's LAN or VPN address and `MCP_ALLOWED_HOSTS` to the exact client-facing name and port, for example `foundry-test.example.internal:18443`. If your client sends an Origin header, include it explicitly in `MCP_ALLOWED_ORIGINS`. Run `docker compose --profile mcp up -d --build` to install the shared asset mount and start both services.
 
 For a loopback-only check, set `MCP_LOCAL_HTTP=1` and retain `MCP_BIND_IP=127.0.0.1`. Set the corresponding host environment variables before running Compose. The client endpoint is `http://127.0.0.1:18443/mcp` for loopback HTTP, or `https://<host>:18443/mcp` for the private HTTPS endpoint.
 
@@ -48,7 +48,14 @@ In [MCP Inspector](https://github.com/modelcontextprotocol/inspector/blob/main/c
 
 The **Foundry MCP** folder in the Journal tab holds the Change Logs, receipt journals, and journals created by the acceptance and recovery scripts. The service files existing Change Logs and receipts there when it provisions the world. To file another new journal there explicitly, use `mcpJournalFolder: true` as a GM. Regular journal creation accepts the usual Foundry folder choice.
 
-Use `view_asset` with a relative Foundry Data path such as `assets/town-map.webp` to inspect an existing image. The tool returns image content for clients that support MCP images and requires Foundry’s **Browse Files** permission. It supports PNG, JPEG, GIF, and WebP files up to 4 MiB.
+## Assets
+
+- `browse_assets` lists folders and supported images for a Foundry Data folder. Continue with `nextOffset`. `search_assets` searches image filenames recursively, ignoring case. Keep the same folder and query when passing back `nextCursor`. A page can have zero matches and still have a cursor.
+- `view_asset` opens an image by its relative Data path, such as `assets/town-map.webp`. The tool returns image content for clients that support MCP images. All three tools require Foundry’s **Browse Files** permission and use the Foundry File Picker. Supported formats are PNG, JPEG, GIF, and WebP. Images opened with `view_asset` can be up to 4 MiB.
+- `start_asset_upload` takes a destination folder under `assets/mcp-managed` and a new `requestId`. Give the returned HTTPS link to the uploader. It expires after ten minutes and accepts one selection of up to 20 files, with 4 MiB per image and 40 MiB combined. The browser sends file bytes directly to the sidecar. The page and `request_status` report results per file, including duplicate names and unsupported formats. Confirmed files are retained if another file fails. Uploads require Foundry’s **Browse Files** and **Upload New Files** permissions.
+- To move a managed image, call `preview_asset_move` with its source path and a destination folder. A GM can then pass the preview’s `confirmation` to `move_asset` with the same paths and a new `requestId`. Both tools check for collisions and references in the active world, including embedded document fields, HTML and wildcard token paths. Compendiums and other worlds aren't scanned. Reserve managed files for the configured world.
+
+Confirmed uploads and moves go to the GM Change Log in the **Foundry MCP** Journal folder. The Linux Docker volume `test-assets` stores the files. The sidecar mounts the full volume at `ASSET_STORE_ROOT` and Foundry mounts only its `files` subdirectory at `Data/assets/mcp-managed`, read-only. The `stage` subdirectory holds private, temporary uploads. Back up the volume alongside Foundry and MCP state. If you already use the `assets/mcp-managed` path, choose a fresh deployment Data directory or migrate those files before mounting.
 
 ## Writes and recovery
 

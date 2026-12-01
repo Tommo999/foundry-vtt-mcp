@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
+import { Assets } from "./assets.ts";
 import { Engine } from "./engine.ts";
 import { WorldError } from "./foundry.ts";
 import type { Identity } from "./storage.ts";
@@ -42,10 +43,12 @@ const recordRef = z.object({
   worldId: z.string(), uuid, id: z.string(), name: z.string(), parentUuid: uuid.nullable(), documentName: z.string(),
   type: z.string().nullable().optional(), revision: revision.optional(), compendium: z.string().optional()
 });
-const resultRef = recordRef.partial().required({ worldId: true, uuid: true });
-const outcome = withError(z.object({
-  worldId: z.string(), requestId, steps: z.array(z.object({
+const resultRef = recordRef.partial().required({ worldId: true, uuid: true }).extend({ uuid: z.string().min(3).max(1024) });
+const outcomeSchema = z.object({
+  worldId: z.string(), requestId, assetState: z.enum(["awaiting_files", "in_progress", "complete", "expired"]).optional(),
+  steps: z.array(z.object({
     index: z.number().int(), operation: z.string(), state: z.enum(["confirmed", "unknown", "rejected", "not_run"]),
+    path: z.string().optional(), name: z.string().optional(),
     changes: z.array(z.object({
       action: z.enum(["create", "update", "delete"]), target: resultRef,
       changes: z.array(z.object({ field: z.string(), before: z.json(), after: z.json() })).optional(),
@@ -53,7 +56,8 @@ const outcome = withError(z.object({
     })),
     error: errorSchema.optional()
   }))
-}));
+});
+const outcome = withError(outcomeSchema);
 const connection = withError(z.object({
   available: z.boolean(), worldId: z.string(), userId: z.string(), worldName: z.string().optional(),
   userName: z.string().optional(), gm: z.boolean().optional(), coreVersion: z.string().optional(),
@@ -80,7 +84,7 @@ function wrap<Arguments>(handler: (args: Arguments) => Promise<unknown>) {
   };
 }
 
-export function buildTools(engine: Engine, identity: Identity) {
+export function buildTools(engine: Engine, identity: Identity, assets = new Assets(engine), origin?: string) {
   const server = new McpServer({ name: "foundry-vtt-mcp", version: "0.1.0" });
   server.registerTool("world_status", { description: "Identify the world, Foundry user and system, and check whether world operations are available.", inputSchema: z.object({}), outputSchema: connection, annotations: { readOnlyHint: true } }, wrap(() => engine.worldStatus(identity)));
   server.registerTool("search_records", {
@@ -109,10 +113,54 @@ export function buildTools(engine: Engine, identity: Identity) {
       return toolFailure(error);
     }
   });
+  const assetPath = z.string().min(1).max(1024);
+  const folder = z.string().max(1024);
+  const offset = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+  const limit = z.number().int().min(1).max(100).optional();
+  const cursor = z.object({ folder, offset });
+  const image = z.object({ path: assetPath, mimeType: z.string() });
+  const readOnly = { readOnlyHint: true, openWorldHint: false };
+  server.registerTool("browse_assets", {
+    description: "List visible folders and supported images in a Foundry Data folder. Omit folder to start at the root. Continue using nextOffset.",
+    inputSchema: z.object({ folder: folder.optional(), offset: offset.optional(), limit }),
+    outputSchema: withError(z.object({
+      entries: z.array(z.object({ path: assetPath, kind: z.enum(["folder", "image"]), mimeType: z.string().optional() })),
+      nextOffset: offset.nullable()
+    })), annotations: readOnly
+  }, wrap(args => engine.world.call(identity, "browseAssets", args)));
+  server.registerTool("search_assets", {
+    description: "Search visible Foundry Data folders recursively by case-insensitive image filename. Pass nextCursor with the same query and folder to continue, even if a page has no matches.",
+    inputSchema: z.object({ folder: folder.optional(), query: z.string().trim().min(1).max(200), cursor: cursor.optional(), limit }),
+    outputSchema: withError(z.object({ entries: z.array(image), nextCursor: cursor.nullable() })), annotations: readOnly
+  }, wrap(args => engine.world.call(identity, "searchAssets", args)));
+  server.registerTool("start_asset_upload", {
+    description: "Create a private single-use HTTPS link and give it to the user to select up to 20 images. Uploads go under assets/mcp-managed. Track each file with request_status.",
+    inputSchema: z.object({ destinationFolder: assetPath, requestId }),
+    outputSchema: withError(outcomeSchema.extend({ uploadUrl: z.string().optional(), expiresAt: z.string().optional() })),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  }, wrap(args => assets.startUpload(identity, args.destinationFolder, args.requestId, origin)));
+  const assetMove = z.object({ sourcePath: assetPath, destinationFolder: assetPath });
+  server.registerTool("preview_asset_move", {
+    description: "Check a managed image move for world references and destination collisions. Show the preview and get user confirmation before moving. Requires a GM.",
+    inputSchema: assetMove,
+    outputSchema: withError(z.object({
+      source: assetPath, destination: assetPath, blocked: z.boolean(), destinationExists: z.boolean(),
+      confirmation: z.string().optional(),
+      references: z.array(z.object({ uuid, name: z.string(), documentName: z.string() }))
+    })), annotations: readOnly
+  }, wrap(async args => {
+    const { fingerprint, ...preview } = await assets.previewMove(identity, args.sourcePath, args.destinationFolder);
+    return preview;
+  }));
+  server.registerTool("move_asset", {
+    description: "Move a managed image after user confirmation. Use a current preview and a new request ID. Requires a GM.",
+    inputSchema: assetMove.extend({ confirmation: z.string().regex(/^\d{13}\.[a-f0-9]{64}$/), requestId }),
+    outputSchema: outcome, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
+  }, wrap(args => assets.move(identity, args.sourcePath, args.destinationFolder, args.confirmation, args.requestId)));
   server.registerTool("preview_delete", { description: "List the exact records affected by deletion. Show the preview to the user and get confirmation before deleting.", inputSchema: z.object({ uuid }),
     outputSchema: withError(z.object({ worldId: z.string(), target: recordRef, affected: z.array(recordRef), confirmation: z.string() })),
     annotations: { readOnlyHint: true } }, wrap(args => engine.preview(identity, args.uuid)));
-  server.registerTool("request_status", { description: "Retrieve the per-operation result for an earlier request, including confirmed, unknown, rejected, and not-run steps.", inputSchema: z.object({ requestId }), outputSchema: outcome, annotations: { readOnlyHint: true } }, wrap(args => engine.requestStatus(identity, args.requestId)));
+  server.registerTool("request_status", { description: "Retrieve the per-operation result for an earlier document or asset request, including confirmed, unknown, rejected, and not-run steps.", inputSchema: z.object({ requestId }), outputSchema: outcome, annotations: { readOnlyHint: true } }, wrap(async args => await assets.status(identity, args.requestId) ?? engine.requestStatus(identity, args.requestId)));
   const names = { create: "create_record", patch: "patch_record", delete: "delete_record", reorder: "reorder_journal_pages", assign_spell: "assign_spell", prepare_spell: "prepare_spell" };
   for (const operation of Object.keys(names) as (keyof typeof names)[]) {
     const inputSchema = entry[operation].extend({ requestId });

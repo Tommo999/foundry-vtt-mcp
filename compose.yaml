@@ -1,10 +1,19 @@
 name: foundry-mcp-test
 
 services:
+  asset-storage-init:
+    image: busybox:latest
+    command: ["sh", "-ec", "mkdir -p /asset-store/files /asset-store/stage && chmod 700 /asset-store/stage"]
+    volumes:
+      - test-assets:/asset-store
+
   foundry:
     image: ${FOUNDRY_IMAGE:-ghcr.io/felddy/foundryvtt:14.371.0}
     hostname: foundry-mcp-test
     user: "0:0"
+    depends_on:
+      asset-storage-init:
+        condition: service_completed_successfully
     environment:
       FOUNDRY_TELEMETRY: "false"
       FOUNDRY_UPNP: "false"
@@ -24,6 +33,12 @@ services:
       - test-config:/data/Config
       - test-worlds:/data/Data/worlds
       - test-systems:/data/Data/systems
+      - type: volume
+        source: test-assets
+        target: /data/Data/assets/mcp-managed
+        read_only: true
+        volume:
+          subpath: files
     ports:
       - "127.0.0.1:${TEST_FOUNDRY_PORT:-18000}:30000"
 
@@ -35,6 +50,7 @@ services:
     shm_size: 512mb
     environment:
       FOUNDRY_URL: http://foundry:30000
+      ASSET_STORE_ROOT: /asset-store
       STATE_DIRECTORY: /state
       BROWSER_DIRECTORY: /profiles
       MCP_PORT: "8443"
@@ -43,6 +59,7 @@ services:
       MCP_ALLOWED_HOSTS: "${MCP_ALLOWED_HOSTS:-localhost:18443,127.0.0.1:18443}"
       MCP_ALLOWED_ORIGINS: "${MCP_ALLOWED_ORIGINS:-}"
     volumes:
+      - test-assets:/asset-store
       - type: bind
         source: ${TEST_DATA_ROOT:-E:/Volumes/foundry-mcp-test}/mcp
         target: /state
@@ -60,3 +77,4 @@ volumes:
   test-config:
   test-worlds:
   test-systems:
+  test-assets:

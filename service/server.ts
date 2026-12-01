@@ -3,6 +3,9 @@ import { createServer as https } from "node:https";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { TLSSocket } from "node:tls";
+import { handleUpload, isUploadPath } from "./asset-upload.ts";
+import { Assets } from "./assets.ts";
 import { Engine } from "./engine.ts";
 import { Foundry, loadConfig } from "./foundry.ts";
 import { stateDirectory, Store } from "./storage.ts";
@@ -11,6 +14,7 @@ import { buildTools } from "./tools.ts";
 const store = new Store();
 const world = new Foundry(await loadConfig());
 const engine = new Engine(store, world);
+const assets = new Assets(engine, process.env.ASSET_STORE_ROOT);
 const hosts = new Set((process.env.MCP_ALLOWED_HOSTS ?? "127.0.0.1:18443,localhost:18443").split(",").map(value => value.trim().toLowerCase()));
 const origins = new Set((process.env.MCP_ALLOWED_ORIGINS ?? "").split(",").filter(Boolean).map(value => value.trim()));
 
@@ -20,11 +24,14 @@ function reply(response: ServerResponse, status: number, message: string) {
 }
 
 async function handle(request: IncomingMessage, response: ServerResponse) {
+  const upload = isUploadPath(request.url);
+  const secureOrigin = request.socket instanceof TLSSocket ? `https://${request.headers.host}` : undefined;
   if (!request.headers.host || !hosts.has(request.headers.host.toLowerCase()) ||
-      (request.headers.origin && !origins.has(request.headers.origin))) {
+      (request.headers.origin && (upload ? request.headers.origin !== secureOrigin : !origins.has(request.headers.origin)))) {
     reply(response, 403, "Disallowed HTTP host or origin.");
     return;
   }
+  if (upload) { await handleUpload(assets, request, response); return; }
   if (request.url === "/health" && request.method === "GET") {
     response.writeHead(200).end("ok");
     return;
@@ -39,7 +46,7 @@ async function handle(request: IncomingMessage, response: ServerResponse) {
   }
   response.setHeader("Cache-Control", "no-store");
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-  const server = buildTools(engine, identity);
+  const server = buildTools(engine, identity, assets, secureOrigin);
   response.once("close", () => { void server.close(); });
   try {
     await server.connect(transport);
@@ -63,7 +70,9 @@ let reconciling = false;
 const timer = setInterval(() => {
   if (reconciling) return;
   reconciling = true;
-  void engine.reconcile().catch(() => console.error("Request reconciliation is pending.")).finally(() => { reconciling = false; });
+  void Promise.allSettled([engine.reconcile(), assets.reconcile()]).then(results => {
+    if (results.some(result => result.status === "rejected")) console.error("Request reconciliation is pending.");
+  }).finally(() => { reconciling = false; });
 }, 12000);
 function shutdown() {
   clearInterval(timer);
