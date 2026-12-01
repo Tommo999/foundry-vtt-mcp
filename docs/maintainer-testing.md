@@ -1,0 +1,33 @@
+# Maintainer test stack
+
+The root `compose.yaml` defines the disposable `foundry-mcp-test` stack. Use a fresh data directory and keep the stack isolated from a live campaign. The supported client installation is the [existing-world quick-start](../quickstart/README.md).
+
+1. Use `E:/Volumes/foundry-mcp-test` on the development Windows host, or set `TEST_DATA_ROOT` to an isolated directory. Create `foundry/container_cache`, `foundry/Data/modules`, `mcp`, and `profiles` under it. Put the Foundry 14.371 Node.js ZIP at `foundry/container_cache/foundryvtt-14.371.zip`.
+2. Run `docker compose up -d foundry`. Open `http://127.0.0.1:18000`, activate Foundry as the license owner, and set a Setup admin password. If the test instance shares a license with a live server, keep the test instance accessible only to the license owner. [Foundry licensing FAQ](https://foundryvtt.com/article/faq/#license-questions)
+3. Install [PF2e 8.7.2](https://github.com/foundryvtt/pf2e/releases/download/pf2e-8.7.2/system.json). Create and launch the `mcp-disposable` world, enable the mounted **Foundry MCP** module, and set the test world as the default for restarts.
+4. Create a dedicated managed GM and a limited account with separate access keys. Keep a separate GM for the review browser. Find user IDs with the module's **Copy MCP connection details** menu or run `game.users.map(({id, name}) => ({id, name}))` in the Foundry GM browser console.
+5. Add both identities to the private `mcp/identities.json` file. Mark the managed GM with `auditGm: true`.
+
+```json
+{
+  "identities": [
+    {
+      "worldId": "mcp-disposable",
+      "userId": "REPLACE_WITH_GM_USER_ID",
+      "accessKey": "REPLACE_WITH_GM_KEY",
+      "auditGm": true
+    },
+    {
+      "worldId": "mcp-disposable",
+      "userId": "REPLACE_WITH_LIMITED_USER_ID",
+      "accessKey": "REPLACE_WITH_LIMITED_USER_KEY"
+    }
+  ]
+}
+```
+
+For a same-computer HTTP test, set `MCP_LOCAL_HTTP=1` and retain `MCP_BIND_IP=127.0.0.1`. For HTTPS tests, provide `mcp/tls.crt` and `mcp/tls.key`, set the allowed host to the exact endpoint, and keep the endpoint on a private network. Start both services with `docker compose --profile mcp up -d --build`. Issue a private test token with `docker compose exec mcp node service/admin.ts issue WORLD_ID USER_ID`.
+
+The Windows data drive on the development host uses exFAT. The test stack stores Foundry's configuration, worlds, systems, and managed artwork in Linux Docker volumes. Stop it with `docker compose --profile mcp stop` to preserve the test data. See the [acceptance checklist](../ACCEPTANCE.md) for live checks.
+
+To package a release from `main`, run the **Quick-start release** GitHub Actions workflow with the tag matching the module version. It builds the private image and creates a draft release with a digest-pinned Compose bundle. Inspect the draft artifacts and verify the install before publishing the draft.

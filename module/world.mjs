@@ -27,7 +27,8 @@ const FIELDS = {
 export function status() {
   return {
     worldId: game.world.id, worldName: game.world.title, userId: game.user.id, userName: game.user.name,
-    gm: game.user.isGM, coreVersion: game.version, systemId: game.system.id, systemVersion: game.system.version
+    gm: game.user.isGM, fullGm: game.user.role === CONST.USER_ROLES.GAMEMASTER,
+    coreVersion: game.version, systemId: game.system.id, systemVersion: game.system.version
   };
 }
 

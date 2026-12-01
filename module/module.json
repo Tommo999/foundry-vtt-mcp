@@ -2,7 +2,7 @@
   "id": "foundry-mcp",
   "title": "Foundry MCP",
   "description": "Authorized MCP tools and Change Log for a PF2e world.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "compatibility": { "minimum": "14", "verified": "14.371", "maximum": "14" },
   "esmodules": ["foundry-mcp.mjs"],
   "relationships": { "systems": [{ "id": "pf2e", "type": "system" }] }

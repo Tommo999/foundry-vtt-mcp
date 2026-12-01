@@ -13,39 +13,64 @@ export const configSchema = z.object({ identities: z.array(identitySchema) }).re
   { message: "Duplicate Foundry identity." }
 ).refine(({ identities }) => new Set(identities.filter(identity => identity.auditGm).map(identity => identity.worldId)).size ===
   identities.filter(identity => identity.auditGm).length, { message: "Configure one audit GM per world." });
-export type Config = z.infer<typeof configSchema>;
+export type Config = z.infer<typeof configSchema> & { environmentIdentity?: boolean };
 type ConfiguredIdentity = z.infer<typeof identitySchema>;
 export type WorldStatus = Identity & {
-  worldName: string; userName: string; gm: boolean; coreVersion: string; systemId: string; systemVersion: string;
+  worldName: string; userName: string; gm: boolean; fullGm?: boolean; coreVersion: string; systemId: string; systemVersion: string;
 };
 export class WorldError extends Error {
   code: string;
   constructor(code: string, message: string) { super(message); this.code = code; }
 }
 
-const endpoint = new URL(process.env.FOUNDRY_URL ?? "http://127.0.0.1:18000");
 const profileDir = process.env.BROWSER_DIRECTORY ?? join(stateDirectory, "profiles");
 export const configPath = join(stateDirectory, "identities.json");
 const worldReady = "globalThis.FoundryMcp !== undefined";
+const identityVariables = ["FOUNDRY_WORLD_ID", "FOUNDRY_USER_ID", "FOUNDRY_PASSWORD"] as const;
 
 function identityKey(identity: Identity) { return `${identity.worldId}:${identity.userId}`; }
 
-export async function loadConfig(): Promise<Config> {
+function foundryEndpoint(value: string) {
   try {
-    return configSchema.parse(JSON.parse(await readFile(configPath, "utf8")));
+    const url = new URL(value);
+    if (["http:", "https:"].includes(url.protocol) && !url.search && !url.hash && !url.username && !url.password) return url;
+  } catch { /* Report the invalid setting without including its value. */ }
+  throw new Error("Set FOUNDRY_URL to the base HTTP or HTTPS address of the running Foundry server, without credentials or a query.");
+}
+
+export async function loadConfig(env = process.env, file = configPath): Promise<Config> {
+  let existing: Config;
+  try {
+    existing = configSchema.parse(JSON.parse(await readFile(file, "utf8")));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { identities: [] };
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("Could not read identities.json. Check its format and permissions.");
+    existing = { identities: [] };
   }
+  if (!identityVariables.some(key => env[key] !== undefined)) return existing;
+  const missing = ["FOUNDRY_URL", ...identityVariables].filter(key => !env[key]?.trim());
+  if (missing.length) throw new Error(`Set these missing Foundry variables: ${missing.join(", ")}.`);
+  if (existing.identities.length) throw new Error("Foundry identity settings conflict. Choose environment variables or identities.json.");
+  foundryEndpoint(env.FOUNDRY_URL!);
+  const parsed = identitySchema.safeParse({
+    worldId: env.FOUNDRY_WORLD_ID, userId: env.FOUNDRY_USER_ID, accessKey: env.FOUNDRY_PASSWORD, auditGm: true
+  });
+  if (!parsed.success) throw new Error("Copy valid FOUNDRY_WORLD_ID and FOUNDRY_USER_ID values from the Foundry MCP module.");
+  return { identities: [parsed.data], environmentIdentity: true };
 }
 
 class Session {
   #context?: BrowserContext;
   #page?: Page;
   #identity: ConfiguredIdentity;
+  #endpoint: URL;
+  #environmentIdentity: boolean;
   #opening?: Promise<Page>;
 
-  constructor(identity: ConfiguredIdentity) { this.#identity = identity; }
+  constructor(identity: ConfiguredIdentity, endpoint: URL, environmentIdentity: boolean) {
+    this.#identity = identity;
+    this.#endpoint = endpoint;
+    this.#environmentIdentity = environmentIdentity;
+  }
 
   async call<T>(browser: Browser, method: string, args: unknown): Promise<T> {
     const page = await this.#open(browser);
@@ -89,35 +114,46 @@ class Session {
 
   async #login(browser: Browser) {
     const id = this.#identity;
+    const endpoint = this.#endpoint;
     const sessionFile = join(profileDir, `${id.worldId}-${id.userId}.json`);
-    await mkdir(profileDir, { recursive: true, mode: 0o700 });
     let storageState;
-    try { storageState = JSON.parse(await readFile(sessionFile, "utf8")); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    // A fresh process in the Compose quick-start verifies its current password against Foundry.
+    if (!this.#environmentIdentity) {
+      await mkdir(profileDir, { recursive: true, mode: 0o700 });
+      try { storageState = JSON.parse(await readFile(sessionFile, "utf8")); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
     }
     this.#context = await browser.newContext({ storageState, viewport: { width: 1440, height: 900 } });
     await this.#context.addInitScript(origin => {
       if (location.origin === origin) localStorage.setItem("core.noCanvas", "true");
     }, endpoint.origin);
     const page = await this.#context.newPage();
+    let guidance = "Check FOUNDRY_URL and make sure the Foundry server is reachable from the MCP container.";
     try {
       const origin = endpoint.origin;
       await page.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
       await page.goto(new URL("game", endpoint.href.replace(/\/?$/, "/")).href, { waitUntil: "commit", timeout: 15000 });
-      if (new URL(page.url()).pathname.endsWith("/join")) {
+      if (/\/join\/?$/.test(new URL(page.url()).pathname)) {
+        guidance = "Check that FOUNDRY_USER_ID identifies the dedicated account in the running world.";
         await page.locator('select[name="userId"]').selectOption(id.userId, { timeout: 12000 });
+        guidance = "Could not sign in. Check FOUNDRY_PASSWORD and make sure the dedicated account is available.";
         const password = page.locator('input[name="password"]');
         if (await password.count()) await password.fill(id.accessKey);
         await page.locator('button[name="join"], button[type="submit"]').first().click({ timeout: 8000 });
+        await page.waitForURL(url => /\/game\/?$/.test(url.pathname), { timeout: 12000, waitUntil: "commit" });
       }
+      guidance = "Launch the expected world and enable the Foundry MCP module in Manage Modules.";
       await page.waitForFunction(worldReady, undefined, { timeout: 30000 });
-      const state = await this.#context.storageState();
-      await writeFile(sessionFile, JSON.stringify(state), { mode: 0o600 });
+      if (!this.#environmentIdentity) {
+        const state = await this.#context.storageState();
+        await writeFile(sessionFile, JSON.stringify(state), { mode: 0o600 });
+      }
       this.#page = page;
       return page;
     } catch {
       await this.close();
-      throw new WorldError("WORLD_UNAVAILABLE", "The world must be running with the Foundry MCP module enabled and the managed user able to join.");
+      throw new WorldError("WORLD_UNAVAILABLE", guidance);
     }
   }
 
@@ -138,10 +174,14 @@ export interface World {
 
 export class Foundry implements World {
   #config: Config;
+  #endpoint: URL;
   #sessions = new Map<string, Session>();
   #browser?: Promise<Browser>;
 
-  constructor(config: Config) { this.#config = config; }
+  constructor(config: Config) {
+    this.#config = config;
+    this.#endpoint = foundryEndpoint(process.env.FOUNDRY_URL ?? "http://127.0.0.1:18000");
+  }
 
   auditGm(worldId: string) {
     return this.#config.identities.find(identity => identity.worldId === worldId && identity.auditGm);
@@ -156,7 +196,7 @@ export class Foundry implements World {
     if (!configured) throw new WorldError("WORLD_UNAVAILABLE", "This Foundry identity has no managed session.");
     let session = this.#sessions.get(key);
     if (!session) {
-      session = new Session(configured);
+      session = new Session(configured, this.#endpoint, this.#config.environmentIdentity === true);
       this.#sessions.set(key, session);
     }
     this.#browser ??= chromium.launch({ headless: true, args: ["--disable-dev-shm-usage"] }).then(browser => {

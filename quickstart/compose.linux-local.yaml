@@ -1,0 +1,6 @@
+services:
+  mcp:
+    network_mode: host
+    ports: !reset []
+    environment:
+      MCP_LISTEN_ADDRESS: 127.0.0.1

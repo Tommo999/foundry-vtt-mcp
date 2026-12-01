@@ -31,6 +31,8 @@ MCP writes are serialized. The live stale check covers a native change made befo
 
 ## Repeat the live checks
 
+Set up the [maintainer test stack](docs/maintainer-testing.md) before running the disposable-world checks below.
+
 Run `pnpm verify:journal-filing` on the Docker host to deploy only the disposable stack’s MCP sidecar and verify both managed and ordinary journal placement. Use the stack’s published endpoint, an existing GM token, and the usual TLS environment. The command checks readiness, deletes its own empty fixtures after previewing them, and emits one JSON summary with elapsed time and request IDs. Use `pnpm --silent verify:journal-filing` to omit pnpm’s command banner, or add `--verbose` for deployment and failure details.
 
 Look up PF2e templates in the installed compendium first. Consult the primary rules or API source when the live records leave a question open.

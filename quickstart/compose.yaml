@@ -1,0 +1,25 @@
+name: foundry-mcp
+
+services:
+  mcp:
+    image: ghcr.io/tommo999/foundry-vtt-mcp-dev:v0.2.0
+    init: true
+    shm_size: 512mb
+    restart: unless-stopped
+    environment:
+      FOUNDRY_URL: ${FOUNDRY_URL:?Set FOUNDRY_URL in .env}
+      FOUNDRY_WORLD_ID: ${FOUNDRY_WORLD_ID:?Set FOUNDRY_WORLD_ID in .env}
+      FOUNDRY_USER_ID: ${FOUNDRY_USER_ID:?Set FOUNDRY_USER_ID in .env}
+      FOUNDRY_PASSWORD: ${FOUNDRY_PASSWORD:?Set FOUNDRY_PASSWORD in .env}
+      STATE_DIRECTORY: /state
+      MCP_LOCAL_HTTP: "1"
+      MCP_BIND_IP: 127.0.0.1
+      MCP_PORT: "${MCP_CONNECT_PORT:-18443}"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:${MCP_CONNECT_PORT:-18443},localhost:${MCP_CONNECT_PORT:-18443}"
+    ports:
+      - "127.0.0.1:${MCP_CONNECT_PORT:-18443}:${MCP_CONNECT_PORT:-18443}"
+    volumes:
+      - state:/state
+
+volumes:
+  state:

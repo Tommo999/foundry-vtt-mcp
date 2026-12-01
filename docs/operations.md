@@ -1,39 +1,69 @@
 # Operations and tool guide
 
-[Back to the README](../README.md) · [HTTPS](#switch-to-https) · [Tool guide](#tool-guide) · [Storage and maintenance](#storage-and-maintenance) · [Development](#development)
+[Back to the README](../README.md) · [Troubleshooting](#troubleshooting) · [HTTPS](#switch-to-https) · [Tool guide](#tool-guide) · [Storage and maintenance](#storage-and-maintenance) · [Development](#development)
+
+## Troubleshooting
+
+| What you see | What to check |
+| --- | --- |
+| Docker cannot reach the engine | Start Docker Desktop or Docker Engine and run `docker compose ps`. |
+| Docker cannot pull the image | Confirm that your GitHub account has access to the private package and that you signed in to `ghcr.io`. |
+| The MCP service cannot reach Foundry | Use the URL the container can reach, including Foundry's port and any path prefix. Check the [platform examples](../quickstart/README.md#2-fill-in-env). |
+| Foundry rejects the sign-in | Recopy the world and user IDs. Verify the dedicated account’s access key in `.env`, then rerun `docker compose up -d`. |
+| The MCP client returns `401` | In the client’s HTTP header settings, enter `Authorization` with the value `Bearer YOUR_MCP_TOKEN` from the setup command. |
 
 ## Switch to HTTPS
 
-Use HTTPS for browser uploads or to connect over a private network. The MCP service reads the certificate and private key from `mcp/tls.crt` and `mcp/tls.key` under your test data folder. Use a certificate trusted by the browser and the MCP client, issued for the hostname or IP address you will use in the connection URL.
+Run the [quick-start](../quickstart/README.md) first and keep the issued token. Use HTTPS for browser uploads or to connect over a private network. The MCP service reads the certificate and key from its state directory. Use a certificate trusted by the browser and MCP client, issued for the hostname or IP address in the connection URL.
 
 ### On the same computer
 
-If you already have a trusted certificate for `localhost`, place the two files in the `mcp` folder. For a local development certificate, install `mkcert`, open a terminal in that folder, and run these commands. [mkcert installation and usage](https://github.com/FiloSottile/mkcert#readme)
+Put `tls.crt` and `tls.key` beside the quick-start `compose.yaml`. For a local development certificate, install `mkcert` and run these commands in that folder. [mkcert installation and usage](https://github.com/FiloSottile/mkcert#readme)
 
 ```console
 mkcert -install
 mkcert -cert-file tls.crt -key-file tls.key localhost 127.0.0.1
 ```
 
-Change `MCP_LOCAL_HTTP=1` to `MCP_LOCAL_HTTP=0` in the project’s `.env`. Keep the MCP service bound to `127.0.0.1`. From the project folder, apply the settings.
+Save this override as `compose.https.yaml`.
+
+```yaml
+services:
+  mcp:
+    environment:
+      MCP_LOCAL_HTTP: "0"
+    volumes:
+      - ./tls.crt:/state/tls.crt:ro
+      - ./tls.key:/state/tls.key:ro
+```
+
+Apply the settings and use the same file arguments for subsequent Compose commands. If you already use the Linux loopback override, include `-f compose.linux-local.yaml` before the HTTPS override.
 
 ```console
-docker compose --profile mcp up -d --build
+docker compose -f compose.yaml -f compose.https.yaml up -d
 ```
 
 Connect to `https://localhost:18443/mcp` using your existing MCP token. If a Node-based client such as MCP Inspector does not trust your private certificate authority, set `NODE_EXTRA_CA_CERTS` to the path to that authority’s PEM certificate before launching the client. For mkcert, the certificate is `rootCA.pem` in the folder reported by `mkcert -CAROOT`. [MCP Inspector’s Node.js settings](https://github.com/modelcontextprotocol/inspector/blob/main/docs/environment-variables.md#nodejs-variables)
 
 ### From another computer
 
-Use the server’s LAN or VPN hostname or IP, make sure the connection address matches the certificate, and keep the endpoint on the private network. In the project’s `.env`, set the following values to match your network.
+Use a trusted certificate for the server’s LAN or VPN hostname. In the HTTPS override, set `MCP_BIND_IP` to the LAN or VPN address and `MCP_ALLOWED_HOSTS` to the exact client-facing host and port. With bridge networking, override the port publication as shown below. Replace the example IP and hostname with your own.
 
-```dotenv
-MCP_LOCAL_HTTP=0
-MCP_BIND_IP=192.168.1.20
-MCP_ALLOWED_HOSTS=foundry-test.example.internal:18443
+```yaml
+services:
+  mcp:
+    environment:
+      MCP_LOCAL_HTTP: "0"
+      MCP_BIND_IP: 192.168.1.20
+      MCP_ALLOWED_HOSTS: "foundry.example.internal:18443"
+    ports: !override
+      - "192.168.1.20:18443:18443"
+    volumes:
+      - ./tls.crt:/state/tls.crt:ro
+      - ./tls.key:/state/tls.key:ro
 ```
 
-In this example, the hostname resolves to `192.168.1.20` and clients connect to `https://foundry-test.example.internal:18443/mcp`. If your client sends an Origin header, add the exact origin to `MCP_ALLOWED_ORIGINS`. Apply the configuration with the Compose command above and connect with the same token.
+With Linux host networking, omit the `ports` block and set `MCP_LISTEN_ADDRESS` to the LAN or VPN IP. If your client sends an Origin header, add its exact origin to `MCP_ALLOWED_ORIGINS`. Apply the override and connect to `https://foundry.example.internal:18443/mcp` with the same token. If you changed `MCP_CONNECT_PORT`, use that port throughout.
 
 ## Tool guide
 
@@ -78,11 +108,9 @@ For a first tool call in MCP Inspector, use `search_records` with this input to 
 
 ## Storage and maintenance
 
-- **Host data folder.** `TEST_DATA_ROOT` points to the folder you created. It holds the Foundry installer cache, regular Foundry data, MCP service state, and managed browser sessions. Keep it private. The MCP state and browser data contain credentials.
-- **Docker volumes.** Docker manages persistent volumes for configuration, worlds, PF2e system data, and managed artwork. This also lets Foundry use Linux file locking on hosts where the data drive uses exFAT. Back up the volumes alongside the host data folder.
-- **Managed artwork.** The sidecar mounts `test-assets` at `ASSET_STORE_ROOT`. Foundry sees its `files` subdirectory as the read-only `Data/assets/mcp-managed` folder. Temporary uploads stay in the separate `stage` directory. If an existing deployment already has files at that Foundry path, migrate them before attaching the managed volume.
-- **Account maintenance.** Add one entry in `identities.json` per dedicated Foundry account. Use a limited account when you want to test its permissions. Set `auditGm: true` on the designated managed GM for that world. Restart the MCP service after editing identities. Revoke a user’s MCP tokens with `docker compose exec mcp node service/admin.ts revoke WORLD_ID USER_ID`.
-- **Other deployments.** To install the in-world module manually, copy the contents of `module/` into `Data/modules/foundry-mcp` under the Foundry user data directory. The MCP service and its storage still need to be configured.
+- **MCP state.** The quick-start stores tokens, request results, and change records in its named Docker volume at `/state`. Back up the volume and keep `.env` private. Use `docker compose stop` to stop the service and preserve its state.
+- **Managed artwork.** For a Linux deployment where both services can share a volume, create `files` and a private `stage` directory on the same filesystem. Mount the volume into the MCP service, set `ASSET_STORE_ROOT` to its mount path, and mount only the `files` subdirectory into Foundry as read-only `Data/assets/mcp-managed`. Migrate any existing files at that Foundry path before attaching the volume. Uploading also requires HTTPS. Use Foundry’s native File Picker to manage files on a server whose storage you cannot share.
+- **Account maintenance.** Set a new password in `.env` and recreate the quick-start container with `docker compose up -d`. Revoke a user's MCP tokens with `docker compose exec mcp node service/admin.ts revoke WORLD_ID USER_ID`. You can still configure more than one managed account with `identities.json` in an advanced deployment. See the [maintainer configuration example](maintainer-testing.md).
 
 ## Development
 

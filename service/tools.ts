@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
+import packageInfo from "../package.json" with { type: "json" };
 import { Assets } from "./assets.ts";
 import { Engine } from "./engine.ts";
 import { WorldError } from "./foundry.ts";
@@ -60,7 +61,7 @@ const outcomeSchema = z.object({
 const outcome = withError(outcomeSchema);
 const connection = withError(z.object({
   available: z.boolean(), worldId: z.string(), userId: z.string(), worldName: z.string().optional(),
-  userName: z.string().optional(), gm: z.boolean().optional(), coreVersion: z.string().optional(),
+  userName: z.string().optional(), gm: z.boolean().optional(), fullGm: z.boolean().optional(), coreVersion: z.string().optional(),
   systemId: z.string().optional(), systemVersion: z.string().optional(), error: errorSchema.optional()
 }));
 
@@ -85,7 +86,7 @@ function wrap<Arguments>(handler: (args: Arguments) => Promise<unknown>) {
 }
 
 export function buildTools(engine: Engine, identity: Identity, assets = new Assets(engine), origin?: string) {
-  const server = new McpServer({ name: "foundry-vtt-mcp", version: "0.1.0" });
+  const server = new McpServer({ name: "foundry-vtt-mcp", version: packageInfo.version });
   server.registerTool("world_status", { description: "Identify the world, Foundry user and system, and check whether world operations are available.", inputSchema: z.object({}), outputSchema: connection, annotations: { readOnlyHint: true } }, wrap(() => engine.worldStatus(identity)));
   server.registerTool("search_records", {
     description: "Search only records visible to this Foundry user. Select an exact UUID before writing. Pages, owned items and placed tokens can be scoped by their parent.",

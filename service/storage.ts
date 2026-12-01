@@ -73,6 +73,10 @@ export class Store {
     return this.#db.prepare("DELETE FROM tokens WHERE worldId = ? AND userId = ?").run(identity.worldId, identity.userId).changes;
   }
 
+  revokeToken(token: string) {
+    this.#db.prepare("DELETE FROM tokens WHERE hash = ?").run(tokenHash(token));
+  }
+
   authenticate(token?: string): Identity | undefined {
     if (!token || !/^[a-zA-Z0-9_-]{43}$/.test(token)) return undefined;
     return this.#db.prepare("SELECT worldId, userId FROM tokens WHERE hash = ?").get(tokenHash(token)) as Identity | undefined;
