@@ -1,6 +1,6 @@
 # Operations and tool guide
 
-[Back to the README](../README.md) · [Troubleshooting](#troubleshooting) · [HTTPS](#switch-to-https) · [Tool guide](#tool-guide) · [Storage and maintenance](#storage-and-maintenance) · [Development](#development)
+[Back to the README](../README.md) · [Troubleshooting](#troubleshooting) · [HTTPS](#switch-to-https) · [Tool guide](#tool-guide) · [Script macros](#script-macros) · [Storage and maintenance](#storage-and-maintenance) · [Development](#development)
 
 ## Troubleshooting
 
@@ -77,6 +77,7 @@ With Linux host networking, omit the `ports` block and set `MCP_LISTEN_ADDRESS` 
 | Preview and confirm a deletion | `preview_delete`, `delete_record` |
 | Reorder a journal’s pages | `reorder_journal_pages` |
 | Assign and prepare PF2e spells | `assign_spell`, `prepare_spell` |
+| Run a reviewed Foundry script | `run_macro` |
 | Submit related record changes and check outcomes | `write_batch`, `request_status` |
 
 For a first tool call in MCP Inspector, use `search_records` with this input to list up to ten visible journal entries.
@@ -90,7 +91,41 @@ For a first tool call in MCP Inspector, use `search_records` with this input to 
 
 - Use the record’s exact Foundry identifier (`uuid`) from search results and a fresh `revision` from `read_record` when editing. For example, patch `text.content` to edit a journal page without replacing its other fields.
 - A linked token uses its base actor. Pass an unlinked token’s UUID with `tokenActor: true` to edit that token’s individual actor. Limited accounts may need ownership to discover a token because the managed browser runs with Foundry’s **No Canvas** setting.
-- Choose an owned, compatible spellcasting entry first, then prepare a slot in a separate call. Macro tools store the macro’s command for use in Foundry.
+- Choose an owned, compatible spellcasting entry first, then prepare a slot in a separate call. Use [Macro Approvals](#script-macros) before running a script through MCP.
+
+### Script macros
+
+In Foundry, sign in as a full Gamemaster and open **Game Settings → Configure Settings → Module Settings → Foundry MCP → Open Macro Approvals**. Select a world script macro, review its code, and click **Approve this version**. The connected MCP account must also be a full Gamemaster. Foundry's native macro permissions still apply. Review and approve the current version after a script edit. Use **Revoke approval** to withdraw MCP access.
+
+Call `run_macro` with the macro's exact `macroUuid` and a new `requestId`. The optional `args` object supplies named JSON arguments, just like a Foundry script reads `scope.weaponUuid`. Use custom JavaScript identifier names. Foundry supplies reserved names such as `actor` and `token`. Arguments can total up to 16 KiB. Use explicit record UUIDs for workflows that run with No Canvas.
+
+The result reports whether Foundry completed the macro. A JSON return value up to 16 KiB appears as `macroOutcome.value`. For unsupported or larger return values the tool reports `outputOmitted`. The GM Change Log records the macro UUID, approved version, connected account, and request ID. Read affected records when you need to validate the script's changes. If a script fails after invocation or the connection drops, use `request_status` with its original ID. A run without a completion receipt can remain `unknown`. Check the world for partial changes before starting a new request.
+
+#### Example macro for linking an NPC Strike
+
+Create a world script macro named **Link NPC Strike** and paste the following example. Pass the NPC's UUID and the UUIDs of the Strike and weapon already on that actor. If the Strike already points to a different weapon, review that link in Foundry before changing it.
+
+```js
+const { actorUuid, strikeUuid, weaponUuid } = scope;
+if (![actorUuid, strikeUuid, weaponUuid].every(id => typeof id === "string")) {
+  throw new Error("Supply the NPC, Strike, and inventory weapon UUIDs.");
+}
+const [npc, strike, weapon] = await Promise.all([actorUuid, strikeUuid, weaponUuid].map(id => fromUuid(id)));
+if (npc?.documentName !== "Actor" || npc.type !== "npc" ||
+    strike?.type !== "melee" || strike.system.action !== "strike" || strike.parent?.uuid !== npc.uuid ||
+    weapon?.type !== "weapon" || weapon.parent?.uuid !== npc.uuid) {
+  throw new Error("The Strike and inventory weapon must belong to the specified NPC.");
+}
+const existing = strike.getFlag("pf2e", "linkedWeapon");
+if (existing && existing !== weapon.id) throw new Error("The Strike already points to a different weapon.");
+if (existing !== weapon.id) await strike.setFlag("pf2e", "linkedWeapon", weapon.id);
+if (npc.items.get(strike.id)?.linkedWeapon?.uuid !== weapon.uuid) {
+  throw new Error("PF2e did not resolve the Strike to the selected weapon.");
+}
+return { actorUuid: npc.uuid, strikeUuid: strike.uuid, weaponUuid: weapon.uuid };
+```
+
+After approval, try “Link Donny’s sword Strike to the sword in his inventory with the approved Link NPC Strike macro, and show me which weapon it linked.”
 - Use `mcpJournalFolder: true` when a GM wants to put a new journal in the **Foundry MCP** folder. Project change logs, write receipts, and managed verification journals are filed there.
 
 ### Artwork

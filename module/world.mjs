@@ -456,6 +456,7 @@ function isArchive(journal, kind, userId = null) {
   const flag = journal.getFlag(MODULE, "internal");
   if (flag?.kind !== kind) return false;
   const ownership = journal.toObject().ownership ?? {};
+  if (kind === "macro-approvals") return Object.values(ownership).every(level => level === NONE);
   if (Object.entries(ownership).some(([id, level]) => id !== userId && level > NONE && !game.users.get(id)?.isGM)) return false;
   return kind === "log" || (flag.userId === userId && ownership[userId] === OWNER);
 }
@@ -517,6 +518,147 @@ function receipt({ receiptId }) {
   const ledgers = archives("receipts", game.user.id).filter(ledger => ledger.canUserModify(game.user, "update"));
   if (!ledgers.length) fail("AUDIT_UNAVAILABLE", "The GM must provision this user's receipt journal.");
   return ledgers.map(ledger => ledger.pages.get(receiptId)?.getFlag(MODULE, "receipt")).find(Boolean) ?? null;
+}
+
+function requireMacroGm() {
+  if (game.user.role !== CONST.USER_ROLES.GAMEMASTER) fail("FORBIDDEN", "A full Gamemaster account is required for MCP macro execution.");
+}
+
+function worldScript(uuid) {
+  const id = /^Macro\.([a-z0-9]{16})$/i.exec(uuid)?.[1];
+  const macro = id && game.macros.get(id);
+  if (!visible(macro) || macro.type !== "script") fail("NOT_FOUND", "Select a world script macro by its exact UUID.");
+  return macro;
+}
+
+function macroSource(macro) {
+  return JSON.stringify([macro.type, macro.scope, macro.author?.id ?? null, macro.command]);
+}
+
+function macroApproval(macro) {
+  return archive("macro-approvals")?.pages.get(macro.id)?.getFlag(MODULE, "macroApproval");
+}
+
+export function reviewMacros() {
+  requireMacroGm();
+  return game.macros.contents.filter(macro => macro.type === "script" && visible(macro)).map(macro => {
+    const approval = macroApproval(macro);
+    const source = macroSource(macro);
+    return { uuid: macro.uuid, name: macro.name, command: macro.command, source,
+      approval: approval?.source === source ? "approved" : approval ? "edited" : "unapproved" };
+  });
+}
+
+export async function setMacroApproval(uuid, reviewedSource, approved) {
+  requireMacroGm();
+  const macro = worldScript(uuid);
+  let ledger = archive("macro-approvals");
+  if (!approved) {
+    await ledger?.pages.get(macro.id)?.delete();
+    return;
+  }
+  if (macroSource(macro) !== reviewedSource) fail("STALE", "The macro changed. Review its current script before approving.");
+  if (!ledger) {
+    const folder = await ensureManagedJournalFolder();
+    const id = "FoundryMcpMacro1";
+    try {
+      ledger = await CONFIG.JournalEntry.documentClass.create({
+        _id: game.journal.has(id) ? foundry.utils.randomID() : id,
+        name: "MCP Macro Approvals", folder: folder.id, ownership: { default: NONE, [game.user.id]: NONE },
+        flags: { [MODULE]: { internal: { kind: "macro-approvals" } } }
+      }, { keepId: true });
+    } catch (error) {
+      ledger = archive("macro-approvals");
+      if (!ledger) throw error;
+    }
+  }
+  if (macroSource(worldScript(uuid)) !== reviewedSource) fail("STALE", "The macro changed. Review its current script before approving.");
+  const approval = { id: foundry.utils.randomID(), source: reviewedSource };
+  const existing = ledger.pages.get(macro.id);
+  if (existing) await existing.setFlag(MODULE, "macroApproval", approval);
+  else await ledger.createEmbeddedDocuments("JournalEntryPage", [{
+    _id: macro.id, name: macro.name, type: "text", flags: { [MODULE]: { macroApproval: approval } }
+  }], { keepId: true });
+}
+
+function approvedMacro(uuid, expectedApproval) {
+  requireMacroGm();
+  const macro = worldScript(uuid);
+  const approval = macroApproval(macro);
+  if (!approval || approval.source !== macroSource(macro) || (expectedApproval && expectedApproval !== approval.id)) {
+    fail("MACRO_APPROVAL_REQUIRED", "A full GM must approve this version in Foundry’s MCP Macro Approvals panel.");
+  }
+  if (!macro.canExecute) fail("FORBIDDEN", "Foundry does not allow this account to execute the macro. Check its native approval and permissions.");
+  return { macro, approval };
+}
+
+const reservedMacroArgs = new Set((
+  "actor token speaker character scope event arguments eval __proto__ constructor prototype " +
+  "await break case catch class const continue debugger default delete do else enum export extends false finally for function " +
+  "if implements import in instanceof interface let new null package private protected public return static super switch this throw " +
+  "true try typeof var void while with yield"
+).split(" "));
+
+function validateMacroArgs(args) {
+  if (!foundry.utils.isPlainObject(args) || Object.keys(args).some(name =>
+    !/^[a-z_$][a-z0-9_$]{0,63}$/i.test(name) || reservedMacroArgs.has(name)) ||
+    new TextEncoder().encode(JSON.stringify(args)).length > 16384) {
+    fail("INVALID_ARGUMENT", "Use custom JavaScript identifier names and JSON arguments totaling at most 16 KiB.");
+  }
+}
+
+function macroOutput(value) {
+  if (value === undefined) return {};
+  let remaining = 16384;
+  function valid(item) {
+    remaining--;
+    if (remaining < 0) return false;
+    if (typeof item === "string") {
+      remaining -= item.length;
+      return remaining >= 0;
+    }
+    if (item === null || typeof item === "boolean" || Number.isFinite(item)) return true;
+    if (Array.isArray(item)) return item.length <= remaining && item.every(valid);
+    return foundry.utils.isPlainObject(item) && Object.entries(item).every(([key, entry]) => valid(key) && valid(entry));
+  }
+  try {
+    if (valid(value)) {
+      const json = JSON.stringify(value);
+      if (new TextEncoder().encode(json).length <= 16384) return { value: JSON.parse(json) };
+    }
+  } catch { /* Keep the successful run even if its output cannot be returned. */ }
+  return { outputOmitted: true };
+}
+
+function macroPlan({ macroUuid, args }) {
+  const { macro, approval } = approvedMacro(macroUuid);
+  validateMacroArgs(args);
+  return { target: meta(macro), approvalId: approval.id };
+}
+
+function macroReceipt({ receiptId }) {
+  requireMacroGm();
+  return archive("receipts", game.user.id)?.pages.get(receiptId)?.getFlag(MODULE, "macroReceipt") ?? null;
+}
+
+async function macroRun({ macroUuid, args, approvalId, receiptId, seal }) {
+  const { macro } = approvedMacro(macroUuid, approvalId);
+  validateMacroArgs(args);
+  const ledger = archive("receipts", game.user.id);
+  if (!ledger?.canUserModify(game.user, "update")) fail("AUDIT_UNAVAILABLE", "The GM must provision this user's receipt journal.");
+  if (ledger.pages.has(receiptId)) fail("DUPLICATE", "A receipt already exists for this request.");
+  try {
+    const running = macro.execute(args);
+    if (!running || typeof running.then !== "function") fail("UNKNOWN", "Foundry did not report macro execution.");
+    const outcome = macroOutput(await running);
+    await ledger.createEmbeddedDocuments("JournalEntryPage", [{
+      _id: receiptId, name: receiptId, type: "text", flags: { [MODULE]: { macroReceipt: { seal, outcome } } }
+    }], { keepId: true });
+    if (macroReceipt({ receiptId })?.seal !== seal) fail("UNKNOWN", "Foundry did not acknowledge macro completion.");
+    return outcome;
+  } catch {
+    fail("UNKNOWN", "The macro may have made changes before completion could be verified. Check the world before requesting another run.");
+  }
 }
 
 async function resultFor(steps) {
@@ -601,4 +743,5 @@ async function auditList() {
     .sort((first, second) => second.at.localeCompare(first.at));
 }
 
-export const worldMethods = { status, search, read, viewAsset, browseAssets, searchAssets, assetAuthority, assetReferences, plan, commit, receipt, recover, provision, auditPublish, auditList };
+export const worldMethods = { status, search, read, viewAsset, browseAssets, searchAssets, assetAuthority, assetReferences,
+  plan, commit, receipt, recover, provision, auditPublish, auditList, macroPlan, macroRun, macroReceipt };

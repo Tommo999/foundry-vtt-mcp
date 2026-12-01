@@ -27,6 +27,10 @@ class TestWorld implements World {
   hidden = false;
   changedAfterCommit = false;
   deletionVersion = "1111111111111111";
+  fullGm = true;
+  macroExecutions = 0;
+  macroCompletion?: { seal: string; outcome: { value: { weaponUuid: string } } };
+  macroFailure?: "before-receipt" | "after-receipt" | "not-approved";
 
   auditGm() { return key; }
   worlds() { return [key.worldId]; }
@@ -35,7 +39,19 @@ class TestWorld implements World {
   async call<T>(_identity: unknown, method: string, args: any = {}): Promise<T> {
     let output: unknown;
     switch (method) {
-      case "status": output = { ...key, systemId: "pf2e", userName: "GM" }; break;
+      case "status": output = { ...key, systemId: "pf2e", userName: "GM", gm: true, fullGm: this.fullGm }; break;
+      case "macroPlan":
+        if (this.macroFailure === "not-approved") throw new WorldError("MACRO_APPROVAL_REQUIRED", "Review the current script.");
+        output = { target: { ...target, uuid: args.macroUuid }, approvalId: "fixture-approval" };
+        break;
+      case "macroRun":
+        this.macroExecutions++;
+        if (this.macroFailure === "before-receipt") throw new WorldError("UNKNOWN", "The script may have written.");
+        this.macroCompletion = { seal: args.seal, outcome: { value: { weaponUuid: args.args.weaponUuid } } };
+        if (this.macroFailure === "after-receipt") throw new WorldError("SESSION_LOST", "Disconnected after recording completion.");
+        output = this.macroCompletion.outcome;
+        break;
+      case "macroReceipt": output = this.macroCompletion; break;
       case "provision": output = true; break;
       case "plan": {
         if (this.forbid || args.input.uuid === "Actor.denied") throw new WorldError("FORBIDDEN", "Denied.");
@@ -79,6 +95,54 @@ function fixture() {
 }
 
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
+
+const macroUuid = "Macro.FoundryMacro0001";
+const macroArgs = { weaponUuid: "Actor.npc.Item.weapon" };
+
+test("an approved macro runs and logs once under concurrent replay and rejects reused IDs", async () => {
+  const { engine, world } = fixture();
+  const runner = engine();
+  const call = () => runner.runMacro(key, "same-macro-run", macroUuid, macroArgs);
+  const [initial, replay] = await Promise.all([call(), call()]);
+  for (const result of [initial, replay]) {
+    assert.equal(result.steps[0].state, "confirmed");
+    assert.deepEqual(result.steps[0].macroOutcome?.value, macroArgs);
+  }
+  assert.equal(world.macroExecutions, 1);
+  assert.equal(world.rows.length, 1);
+  assert.equal(initial.steps[0].changes[0].approvalId, "fixture-approval");
+  await assert.rejects(runner.runMacro(key, "same-macro-run", macroUuid, {}), { code: "REQUEST_ID_REUSED" });
+  await assert.rejects(runner.mutate(key, "same-macro-run", [mutation]), { code: "REQUEST_ID_REUSED" });
+  world.fullGm = false;
+  await assert.rejects(call(), { code: "FORBIDDEN" });
+  await assert.rejects(runner.requestStatus(key, "same-macro-run"), { code: "FORBIDDEN" });
+});
+
+test("macro recovery checks receipts after restart and never repeats an uncertain execution", async () => {
+  for (const mode of ["before-receipt", "after-receipt"] as const) {
+    const state = fixture();
+    state.world.macroFailure = mode;
+    const original = await state.engine().runMacro(key, "macro-disconnect", macroUuid, macroArgs);
+    assert.equal(original.steps[0].state, "unknown");
+    state.reopen();
+    const runner = state.engine();
+    const status = await runner.requestStatus(key, "macro-disconnect");
+    const expected = mode === "after-receipt" ? "confirmed" : "unknown";
+    assert.equal(status.steps[0].state, expected);
+    assert.equal((await runner.runMacro(key, "macro-disconnect", macroUuid, macroArgs)).steps[0].state, expected);
+    assert.equal(state.world.macroExecutions, 1);
+    assert.equal(state.world.rows.length, mode === "after-receipt" ? 1 : 0);
+  }
+});
+
+test("unapproved macro scripts are rejected before dispatch", async () => {
+  const { engine, world } = fixture();
+  world.macroFailure = "not-approved";
+  const rejected = await engine().runMacro(key, "macro-needs-approval", macroUuid, {});
+  assert.equal(rejected.steps[0].state, "rejected");
+  assert.equal(rejected.steps[0].error?.code, "MACRO_APPROVAL_REQUIRED");
+  assert.equal(world.macroExecutions, 0);
+});
 
 test("tokens bind to the configured world and user, and revocation survives restart", () => {
   const state = fixture();

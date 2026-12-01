@@ -7,13 +7,15 @@ import type { AssetJob } from "./assets.ts";
 export type Identity = { worldId: string; userId: string };
 export type Change = { field: string; before: unknown; after: unknown };
 export type RecordRef = { uuid: string; id: string; name: string; documentName: string; parentUuid: string | null; worldId: string; revision?: string };
-export type Result = { target: RecordRef; action: "create" | "update" | "delete"; changes: Change[]; affected: RecordRef[]; verification?: "receipt" };
+export type Result = { target: RecordRef; action: "create" | "update" | "delete" | "execute"; changes: Change[]; affected: RecordRef[]; verification?: "receipt"; approvalId?: string };
+export type MacroOutcome = { value?: unknown; outputOmitted?: true };
 export type Plan = { steps: (Result & { uuid: string; data: unknown })[]; checks: { uuid: string; revision: string }[] };
 export type Audit = Result & Identity & { id: string; requestId: string; userName: string; at: string };
 export type Step = {
   state: "not_run" | "submitted" | "confirmed" | "rejected";
   operation: string; input: Record<string, unknown>; plan?: Plan; receiptId?: string; seal?: string;
-  at?: string; userName?: string; results?: Result[]; error?: { code: string; message: string }
+  at?: string; userName?: string; results?: Result[]; error?: { code: string; message: string };
+  macro?: { target: RecordRef; approvalId: string; outcome?: MacroOutcome };
 };
 export type Request = Identity & { requestId: string; hash: string; steps: Step[]; checkedAt?: string };
 

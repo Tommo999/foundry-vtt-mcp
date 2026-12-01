@@ -9,6 +9,7 @@ Foundry VTT MCP connects an AI assistant to your existing Pathfinder 2e world in
 - Assign PF2e spells to compatible spellcasting entries and prepare them in specific slots.
 - Browse, search, and view artwork. With shared storage and HTTPS configured, upload batches of images and move managed files.
 - Preview deletions and image moves, check the outcome of interrupted requests, and review confirmed changes in the GM Change Log.
+- Run reviewed Foundry script macros as a full Gamemaster, using the arguments the macro expects.
 
 ## Installation
 
@@ -46,6 +47,7 @@ These are the prompts you can type into a connected AI assistant. For a task tha
 | `reorder_journal_pages` | Sets the order of all pages in a journal. | “In Gatehouse Watch, put Overview first, Patrol Route second, and Roster last. Those are its three pages.” |
 | `assign_spell` | Adds a spell to a compatible PF2e spellcasting entry. | “Assign Heal from the compendium to Mira’s divine spellcasting entry.” |
 | `prepare_spell` | Prepares an assigned spell in a specific PF2e slot. | “Prepare Heal in Mira’s first rank-1 spell slot.” |
+| `run_macro` | Runs a world script macro approved by a full Gamemaster. | “Run the approved Link NPC Strike macro to link Donny’s sword Strike to the sword in his inventory.” |
 
 ### Artwork
 

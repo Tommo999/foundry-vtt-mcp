@@ -51,11 +51,12 @@ const outcomeSchema = z.object({
     index: z.number().int(), operation: z.string(), state: z.enum(["confirmed", "unknown", "rejected", "not_run"]),
     path: z.string().optional(), name: z.string().optional(),
     changes: z.array(z.object({
-      action: z.enum(["create", "update", "delete"]), target: resultRef,
+      action: z.enum(["create", "update", "delete", "execute"]), target: resultRef, approvalId: z.string().optional(),
       changes: z.array(z.object({ field: z.string(), before: z.json(), after: z.json() })).optional(),
       affected: z.array(recordRef).optional(), verification: z.literal("receipt").optional()
     })),
-    error: errorSchema.optional()
+    error: errorSchema.optional(),
+    macroOutcome: z.object({ value: z.json().optional(), outputOmitted: z.literal(true).optional() }).optional()
   }))
 });
 const outcome = withError(outcomeSchema);
@@ -161,7 +162,16 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
   server.registerTool("preview_delete", { description: "List the exact records affected by deletion. Show the preview to the user and get confirmation before deleting.", inputSchema: z.object({ uuid }),
     outputSchema: withError(z.object({ worldId: z.string(), target: recordRef, affected: z.array(recordRef), confirmation: z.string() })),
     annotations: { readOnlyHint: true } }, wrap(args => engine.preview(identity, args.uuid)));
-  server.registerTool("request_status", { description: "Retrieve the per-operation result for an earlier document or asset request, including confirmed, unknown, rejected, and not-run steps.", inputSchema: z.object({ requestId }), outputSchema: outcome, annotations: { readOnlyHint: true } }, wrap(async args => await assets.status(identity, args.requestId) ?? engine.requestStatus(identity, args.requestId)));
+  server.registerTool("request_status", { description: "Retrieve the per-operation result for an earlier document, asset, or macro request, including confirmed, unknown, rejected, and not-run steps.", inputSchema: z.object({ requestId }), outputSchema: outcome, annotations: { readOnlyHint: true } }, wrap(async args => await assets.status(identity, args.requestId) ?? engine.requestStatus(identity, args.requestId)));
+  server.registerTool("run_macro", {
+    description: "Run a GM-approved world script macro by UUID as the connected full Gamemaster. Pass custom named JSON arguments. Scripts may change world data. Use request_status to check an interrupted run before considering a new request ID.",
+    inputSchema: z.object({
+      macroUuid: z.string().regex(/^Macro\.[a-z0-9]{16}$/i), requestId,
+      args: z.record(z.string().max(64), z.json())
+        .refine(value => Buffer.byteLength(JSON.stringify(value)) <= 16384, "Macro arguments must total at most 16 KiB.").optional()
+    }),
+    outputSchema: outcome, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
+  }, wrap(args => engine.runMacro(identity, args.requestId, args.macroUuid, args.args ?? {})));
   const names = { create: "create_record", patch: "patch_record", delete: "delete_record", reorder: "reorder_journal_pages", assign_spell: "assign_spell", prepare_spell: "prepare_spell" };
   for (const operation of Object.keys(names) as (keyof typeof names)[]) {
     const inputSchema = entry[operation].extend({ requestId });

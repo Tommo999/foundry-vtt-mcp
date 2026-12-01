@@ -2,7 +2,7 @@
   "id": "foundry-mcp",
   "title": "Foundry MCP",
   "description": "Authorized MCP tools and Change Log for a PF2e world.",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "url": "https://github.com/Tommo999/foundry-vtt-mcp",
   "manifest": "https://github.com/Tommo999/foundry-vtt-mcp/releases/latest/download/module.json",
   "compatibility": { "minimum": "14", "verified": "14.371", "maximum": "14" },

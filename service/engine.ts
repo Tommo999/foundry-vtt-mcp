@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { digest, type Audit, type Identity, type Plan, type Request, type Result, type Step, type Store } from "./storage.ts";
+import { digest, type Audit, type Identity, type MacroOutcome, type Plan, type RecordRef, type Request, type Result, type Step, type Store } from "./storage.ts";
 import { WorldError, type World, type WorldStatus } from "./foundry.ts";
 
 export type Mutation = { operation: string; input: Record<string, unknown> };
@@ -82,11 +82,47 @@ export class Engine {
     this.store.save(request, rows);
   }
 
+  async #macroAuthority(identity: Identity) {
+    const status = await this.world.call<WorldStatus>(identity, "status");
+    if (!status.fullGm) throw new WorldError("FORBIDDEN", "A full Gamemaster account is required for MCP macro execution.");
+    return status;
+  }
+
+  #finishMacro(request: Request, step: Step, outcome: MacroOutcome, recovered = false) {
+    const macro = step.macro!;
+    macro.outcome = outcome;
+    try {
+      this.#finish(request, step, [{ action: "execute", target: macro.target, approvalId: macro.approvalId,
+        changes: [], affected: [], ...(recovered ? { verification: "receipt" } : {}) }]);
+    } catch (error) {
+      step.state = "submitted";
+      delete step.results;
+      delete macro.outcome;
+      throw error;
+    }
+  }
+
+  async #dispatchMacro(request: Request, step: Step, status: WorldStatus) {
+    const { input } = step;
+    const macro = await this.world.call<{ target: RecordRef; approvalId: string }>(request, "macroPlan", input);
+    const receiptId = this.store.seal({ worldId: request.worldId, userId: request.userId, requestId: request.requestId, purpose: "macro" }).slice(0, 16);
+    const seal = this.store.seal({ receiptId, hash: request.hash, macro });
+    Object.assign(step, { state: "submitted", macro, receiptId, seal, userName: status.userName, at: new Date().toISOString() });
+    this.store.save(request);
+    const outcome = await this.world.call<MacroOutcome>(request, "macroRun", { ...input, approvalId: macro.approvalId, receiptId, seal });
+    this.#finishMacro(request, step, outcome);
+  }
+
   async #recover(request: Request) {
     const submitted = request.steps.filter(step => step.state === "submitted");
     if (submitted.length) request.checkedAt = new Date().toISOString();
     for (const step of submitted) {
       try {
+        if (step.macro) {
+          const receipt = await this.world.call<{ seal: string; outcome: MacroOutcome } | null>(request, "macroReceipt", { receiptId: step.receiptId });
+          if (receipt?.seal === step.seal && receipt?.outcome) this.#finishMacro(request, step, receipt.outcome, true);
+          continue;
+        }
         const receipt = await this.world.call<string | null>(request, "receipt", { receiptId: step.receiptId });
         if (receipt !== step.seal) continue;
         let results: Result[];
@@ -114,8 +150,9 @@ export class Engine {
       for (const result of step.results ?? []) {
         if (fresh) {
           changes.push(result);
-        } else if (result.action === "delete") {
-          changes.push({ action: result.action, target: { worldId: request.worldId, uuid: result.target.uuid } });
+        } else if (result.action === "delete" || result.action === "execute") {
+          changes.push({ action: result.action, target: { worldId: request.worldId, uuid: result.target.uuid },
+            ...(result.approvalId ? { approvalId: result.approvalId } : {}) });
         } else {
           try {
             const { uuid, worldId, id, name, documentName, parentUuid, revision } = await this.world.call<Result["target"]>(
@@ -126,7 +163,8 @@ export class Engine {
         }
       }
       steps.push({ index, operation: step.operation, state: step.state === "submitted" ? "unknown" : step.state,
-        changes, ...(step.error ? { error: step.error } : {}) });
+        changes, ...(step.error ? { error: step.error } : {}),
+        ...(step.macro?.outcome ? { macroOutcome: step.macro.outcome } : {}) });
     }
     return { worldId: request.worldId, requestId: request.requestId, steps };
   }
@@ -135,10 +173,15 @@ export class Engine {
     return this.runSerialized(identity.worldId, async () => {
       const request = this.store.get(identity, requestId);
       if (!request) throw new WorldError("NOT_FOUND", "This request ID was not found for the current user and world.");
+      if (request.steps[0]?.operation === "run_macro") await this.#macroAuthority(identity);
       await this.#recover(request);
       await this.#publish(identity.worldId);
       return this.#response(request);
     });
+  }
+
+  runMacro(identity: Identity, requestId: string, macroUuid: string, args: Record<string, unknown>) {
+    return this.mutate(identity, requestId, [{ operation: "run_macro", input: { macroUuid, args } }]);
   }
 
   mutate(identity: Identity, requestId: string, mutations: Mutation[]) {
@@ -147,13 +190,14 @@ export class Engine {
       if (this.store.getAsset(identity, requestId)) throw new WorldError("REQUEST_ID_REUSED", "Use a new request ID for different input.");
       const hash = digest(mutations);
       const existing = this.store.get(identity, requestId);
+      const macroStatus = mutations[0]?.operation === "run_macro" ? await this.#macroAuthority(identity) : undefined;
       if (existing) {
         if (existing.hash !== hash) throw new WorldError("REQUEST_ID_REUSED", "Use a new request ID for different input.");
         await this.#recover(existing);
         await this.#publish(identity.worldId);
         return this.#response(existing);
       }
-      const status = await this.world.call<WorldStatus>(identity, "status");
+      const status = macroStatus ?? await this.world.call<WorldStatus>(identity, "status");
       if (status.systemId !== "pf2e") throw new WorldError("UNSUPPORTED_SYSTEM", "Open the configured PF2e world.");
       await this.#provision(identity.worldId);
       const request: Request = { ...key, hash, steps: mutations.map(mutation => ({
@@ -162,6 +206,10 @@ export class Engine {
       this.store.add(request);
       for (const [index, step] of request.steps.entries()) {
         try {
+          if (step.operation === "run_macro") {
+            await this.#dispatchMacro(request, step, status);
+            continue;
+          }
           const input = { ...step.input, id: randomId(), levelId: randomId() };
           const expectedPlan = await this.world.call<Plan>(identity, "plan", { operation: step.operation, input });
           if (step.operation === "delete") {
