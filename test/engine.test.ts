@@ -25,6 +25,7 @@ class TestWorld implements World {
   publish = true;
   rows: { id: string }[] = [];
   hidden = false;
+  changedAfterCommit = false;
   deletionVersion = "1111111111111111";
 
   auditGm() { return key; }
@@ -50,7 +51,9 @@ class TestWorld implements World {
         output = [result];
         break;
       case "receipt": output = this.receipt; break;
-      case "recover": output = [result]; break;
+      case "recover":
+        if (this.changedAfterCommit) throw new WorldError("UNKNOWN", "The record was edited after the original commit.");
+        output = [result]; break;
       case "read":
         if (this.hidden) throw new WorldError("NOT_FOUND", "Hidden.");
         output = target;
@@ -95,6 +98,7 @@ test("an acknowledged write is executed and logged once when retried concurrentl
   ]);
   assert.equal(first.steps[0].state, "confirmed");
   assert.equal(second.steps[0].state, "confirmed");
+  assert.equal("changes" in second.steps[0].changes[0], false);
   assert.equal(world.commits, 1);
   assert.equal(world.rows.length, 1);
   await assert.rejects(runner.mutate(key, "journal-edit", [{ ...mutation, input: {} }]), { code: "REQUEST_ID_REUSED" });
@@ -120,6 +124,19 @@ test("a denied middle step stops the batch and preserves the completed change", 
   assert.deepEqual(result.steps.map(step => step.state), ["confirmed", "rejected", "not_run"]);
   assert.equal(state.world.rows.length, 1);
   assert.equal(state.world.commits, 1);
+});
+
+test("a later native edit does not erase the committed receipt or its audit entry", async () => {
+  const state = fixture();
+  state.world.loseResponse = true;
+  await state.engine().mutate(key, "later-native-edit", [mutation]);
+  state.reopen();
+  state.world.changedAfterCommit = true;
+  const recovered = await state.engine().requestStatus(key, "later-native-edit");
+  assert.equal(recovered.steps[0].state, "confirmed");
+  assert.equal(state.store.get(key, "later-native-edit")?.steps[0].results?.[0].verification, "receipt");
+  assert.equal(state.world.commits, 1);
+  assert.equal(state.world.rows.length, 1);
 });
 
 test("a changed deletion preview cannot authorize a write", async () => {

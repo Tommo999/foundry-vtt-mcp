@@ -20,7 +20,12 @@ class ChangeLog extends foundry.applications.api.ApplicationV2 {
       metadata.textContent = [row.target?.uuid, row.target?.parentUuid, row.requestId].filter(Boolean).join(" · ");
       const changes = document.createElement("pre");
       changes.style.whiteSpace = "pre-wrap";
-      changes.textContent = JSON.stringify({ changes: row.changes, affected: row.affected }, null, 2);
+      changes.textContent = JSON.stringify({
+        ...(row.verification === "receipt" ? {
+          evidence: "A receipt confirms the batch. These are the planned field values. The original saved values could not be read."
+        } : {}),
+        changes: row.changes, affected: row.affected
+      }, null, 2);
       entry.append(heading, metadata, changes);
       root.append(entry);
     }

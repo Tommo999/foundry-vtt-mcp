@@ -79,17 +79,28 @@ export class Engine {
   }
 
   async #recover(request: Request) {
-    for (const step of request.steps.filter(step => step.state === "submitted")) {
+    const submitted = request.steps.filter(step => step.state === "submitted");
+    if (submitted.length) request.checkedAt = new Date().toISOString();
+    for (const step of submitted) {
       try {
         const receipt = await this.world.call<string | null>(request, "receipt", { receiptId: step.receiptId });
         if (receipt !== step.seal) continue;
-        const results = await this.world.call<Result[]>(request, "recover", { expectedPlan: step.plan });
+        let results: Result[];
+        try {
+          results = await this.world.call<Result[]>(request, "recover", { expectedPlan: step.plan });
+        } catch {
+          // The sealed in-world batch receipt survives later edits. The original
+          // normalized values are unavailable, so retain the planned fields as such.
+          results = (step.plan?.steps ?? []).filter(item => item.action !== "update" || item.changes.length)
+            .map(({ action, target, changes, affected }) => ({ action, target, changes, affected, verification: "receipt" }));
+        }
         this.#finish(request, step, results);
       } catch (error) {
         step.error = problem(error);
         this.store.save(request);
       }
     }
+    if (submitted.length) this.store.save(request);
   }
 
   async #response(request: Request, fresh = false) {
@@ -103,8 +114,10 @@ export class Engine {
           changes.push({ action: result.action, target: { worldId: request.worldId, uuid: result.target.uuid } });
         } else {
           try {
-            await this.world.call(request, "read", { uuid: result.target.uuid });
-            changes.push(result);
+            const { uuid, worldId, id, name, documentName, parentUuid, revision } = await this.world.call<Result["target"]>(
+              request, "read", { uuid: result.target.uuid }
+            );
+            changes.push({ action: result.action, target: { uuid, worldId, id, name, documentName, parentUuid, revision } });
           } catch { /* A replay must honor current visibility. */ }
         }
       }
@@ -169,7 +182,7 @@ export class Engine {
         }
       }
       await this.#publish(identity.worldId);
-      return this.#response(request, true);
+      return this.#response(request, status.gm);
     });
   }
 

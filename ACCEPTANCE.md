@@ -17,5 +17,19 @@ Deployment target is Foundry core 14.371, PF2e 8.7.2, and an external MCP Inspec
 
 ## Verification to date
 
-- Foundry 14.371 starts on the isolated local Docker project and reaches its license screen.
-- Unit coverage uses a simulated Foundry backend for transaction results and disconnects. Live world coverage requires activation and completion of the checklist above.
+- Foundry 14.371 and PF2e 8.7.2 are running in the licensed `mcp-disposable` world on Docker Compose project `foundry-mcp-test`.
+- MCP Inspector 2.17.0 identified the live world over loopback HTTPS. The independent MCP SDK client discovered the tools and confirmed a journal page edit with its sibling unchanged, replay of the same request ID, and rejection of a stale revision.
+- MCP Inspector 2.17.0 connected from the host to the private Ethernet HTTPS endpoint and identified the same disposable world. A physical second-computer run is pending.
+- The MCP endpoint reported the configured world unavailable while the test Foundry container was stopped. It reconnected after the container started with the disposable world configured as the default.
+- The SDK client verified page reordering, select-by-UUID with duplicate actor names, owned equipment and compendium copies, assignment before slot preparation, macro edit behavior, inactive scene artwork, token movement and synthetic actor scope, and scene deletion with child IDs while preserving source actors and the original active scene.
+- A native limited user authenticated successfully. Searches and UUID reads withheld hidden journal records, Foundry denied a journal creation, and the credentials could not read another user's request outcome.
+- A real Foundry batch committed while the test harness discarded its success response. A later native edit changed the first page, and the next batch step stayed untouched. After reopening the SQLite ledger, the service confirmed the write from its sealed receipt and published exactly one audit entry. The registered GM Change Log rendered both that entry and the original journal edit after a Foundry browser reload.
+- Unit coverage exercises the ledger, a simulated interrupted transaction, and actual HTTP tool discovery and authentication. Release acceptance across every content and permission variant remains open.
+
+MCP writes are serialized. The live stale check covers a native change made before dispatch. The interval between the last client-side revision check and Foundry's server commit still needs a server-side conditional-write guarantee. Each in-world receipt journal grants its configured writer native ownership, so deliberate deletion of a receipt before reconciliation can leave an outcome unresolved.
+
+## Repeat the live checks
+
+Set `FOUNDRY_MCP_TOKEN` from the disposable world's managed GM and `NODE_EXTRA_CA_CERTS` if the test endpoint uses a private certificate. Run `node scripts/acceptance.ts` against `FOUNDRY_MCP_ENDPOINT`, which defaults to loopback HTTPS. Set `FOUNDRY_MCP_TEST_ARTWORK` to an existing Data path to check artwork persistence. Set `FOUNDRY_MCP_ACCEPTANCE_MODE=journal` to exercise just the journal milestone.
+
+Run `node scripts/verify-foundry.ts` to inject a lost acknowledgement after a real Foundry commit. The script reopens its SQLite ledger, reconciles the receipt, and renders the Foundry Change Log after a browser reload. It uses a separate reviewing GM session on the disposable world. Set `FOUNDRY_TEST_BROWSER` to an installed Chromium executable if Playwright's bundled browser is unavailable. You can also set `FOUNDRY_TEST_JOURNAL_REQUEST` and `FOUNDRY_TEST_JOURNAL_UUID` to the matching values emitted by the journal acceptance run.

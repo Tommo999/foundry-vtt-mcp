@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 export type Identity = { worldId: string; userId: string };
 export type Change = { field: string; before: unknown; after: unknown };
 export type RecordRef = { uuid: string; id: string; name: string; documentName: string; parentUuid: string | null; worldId: string; revision?: string };
-export type Result = { target: RecordRef; action: "create" | "update" | "delete"; changes: Change[]; affected: RecordRef[] };
+export type Result = { target: RecordRef; action: "create" | "update" | "delete"; changes: Change[]; affected: RecordRef[]; verification?: "receipt" };
 export type Plan = { steps: (Result & { uuid: string; data: unknown })[]; checks: { uuid: string; revision: string }[] };
 export type Audit = Result & Identity & { id: string; requestId: string; userName: string; at: string };
 export type Step = {
@@ -14,7 +14,7 @@ export type Step = {
   operation: string; input: Record<string, unknown>; plan?: Plan; receiptId?: string; seal?: string;
   at?: string; userName?: string; results?: Result[]; error?: { code: string; message: string }
 };
-export type Request = Identity & { requestId: string; hash: string; steps: Step[] };
+export type Request = Identity & { requestId: string; hash: string; steps: Step[]; checkedAt?: string };
 
 export const stateDirectory = process.env.STATE_DIRECTORY ?? ".state";
 
@@ -107,7 +107,7 @@ export class Store {
     return this.#db.prepare(`
       SELECT body FROM requests WHERE worldId = ? AND EXISTS (
         SELECT 1 FROM json_each(requests.body, '$.steps') WHERE json_extract(value, '$.state') = 'submitted'
-      ) LIMIT 50
+      ) ORDER BY COALESCE(json_extract(body, '$.checkedAt'), ''), rowid LIMIT 10
     `).all(worldId).map(row => JSON.parse(String(row.body)));
   }
 

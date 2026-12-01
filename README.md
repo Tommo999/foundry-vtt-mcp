@@ -32,11 +32,15 @@ The Compose project is named `foundry-mcp-test`. Its default Windows data root i
 
 The Windows `E:` drive on the test host uses exFAT. The dedicated Docker volumes `test-config`, `test-worlds`, and `test-systems` hold Foundry files that require Linux file-lock semantics, including the installed PF2e compendiums. The host mount holds the installer cache, regular Foundry data, and the sidecar's state and profiles. Stop the stack using `docker compose --profile mcp stop` to preserve its data.
 
+Set the disposable world as Foundry's default world if it should open automatically when the test container starts.
+
 ## Connect a client
 
 For use from a second computer, put a trusted TLS certificate and its private key at `mcp/tls.crt` and `mcp/tls.key` under the test root. Set `MCP_BIND_IP` to the host's LAN or VPN address and `MCP_ALLOWED_HOSTS` to the exact client-facing name and port, for example `foundry-test.example.internal:18443`. If your client sends an Origin header, include it explicitly in `MCP_ALLOWED_ORIGINS`. Start the sidecar with `docker compose --profile mcp up -d --build mcp`.
 
 For a loopback-only check, set `MCP_LOCAL_HTTP=1` and retain `MCP_BIND_IP=127.0.0.1`. Set the corresponding host environment variables before running Compose. The client endpoint is `http://127.0.0.1:18443/mcp` for loopback HTTP, or `https://<host>:18443/mcp` for the private HTTPS endpoint.
+
+Managed browsers use Foundry's client-only No Canvas setting so they can run on a headless host. GMs can manage scene documents without an active canvas. For limited accounts, token discovery requires ownership when the managed client cannot evaluate canvas visibility.
 
 Issue a bearer credential with `docker compose exec mcp node service/admin.ts issue WORLD_ID USER_ID`. Store the printed value in the client's private configuration and send it as the Bearer value in the Authorization header. Revoke a user's MCP credentials with `docker compose exec mcp node service/admin.ts revoke WORLD_ID USER_ID`. Restart the sidecar after changing managed identities.
 
@@ -46,10 +50,11 @@ In [MCP Inspector](https://github.com/modelcontextprotocol/inspector/blob/main/c
 
 - Use exact UUIDs from search results and the revision returned by `read_record`. A journal page edit can patch `text.content` while preserving its other fields.
 - Give every write a new `requestId`. After a timeout use `request_status` or repeat the original call with the same ID and input. A confirmed step has a saved result. An unknown step needs reconciliation. A rejected or not-run step did not reach a confirmed mutation. Batch processing stops after the first failed or unresolved step.
+- If a durable receipt confirms a write but later changes prevent direct readback of its original values, the Change Log identifies the sealed field values as planned. Replay returns outcome and currently visible target identifiers.
 - Before deleting a record, present `preview_delete` to the operator and use its confirmation in `delete_record` after the operator approves. Re-preview if the impact changes. Confirmed deletions remain in the Change Log.
 - If `world_status` says unavailable, open the configured PF2e world, confirm the module is enabled, and verify that the dedicated account can join. The service reopens a lost managed session when a later tool call needs it.
 - A linked token's actor is the underlying world Actor. Use `tokenActor: true` with an unlinked token UUID for token-specific actor edits. Select an owned spellcasting entry when assigning a spell, then prepare a slot separately. A macro write stores its command.
 
 ## Development
 
-Use Node 24 and pnpm 11.25.0. Run `pnpm install --frozen-lockfile`, `pnpm check`, and `pnpm test`. The tests exercise the SQLite ledger, authenticated identities, and request recovery with a simulated Foundry transaction backend. The [acceptance checklist](ACCEPTANCE.md) tracks live Foundry cases separately.
+Use Node 24 and pnpm 11.25.0. Run `pnpm install --frozen-lockfile`, `pnpm check`, and `pnpm test`. The tests exercise the SQLite ledger, authenticated HTTP tool discovery, and request recovery. The [acceptance checklist](ACCEPTANCE.md) records the live Foundry cases and how to repeat them.

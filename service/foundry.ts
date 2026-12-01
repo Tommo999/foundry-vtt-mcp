@@ -53,7 +53,10 @@ class Session {
     try {
       const evaluation = page.evaluate(async ({ method, args, identity }) => {
         const bridge = (globalThis as any).FoundryMcp;
-        if (typeof bridge?.call !== "function") return { error: { code: "WORLD_UNAVAILABLE", message: "The Foundry session is disconnected." } };
+        const session = (globalThis as any).game;
+        if (typeof bridge?.call !== "function" || session?.socket?.connected === false) {
+          return { error: { code: "WORLD_UNAVAILABLE", message: "The Foundry session is disconnected." } };
+        }
         const current = await bridge.call("status", {});
         if (current.value?.worldId !== identity.worldId || current.value?.userId !== identity.userId) {
           return { error: { code: "WORLD_UNAVAILABLE", message: "The running world or signed-in user does not match this credential." } };
@@ -92,19 +95,22 @@ class Session {
     try { storageState = JSON.parse(await readFile(sessionFile, "utf8")); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    this.#context = await browser.newContext({ storageState });
+    this.#context = await browser.newContext({ storageState, viewport: { width: 1440, height: 900 } });
+    await this.#context.addInitScript(origin => {
+      if (location.origin === origin) localStorage.setItem("core.noCanvas", "true");
+    }, endpoint.origin);
     const page = await this.#context.newPage();
     try {
       const origin = endpoint.origin;
       await page.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-      await page.goto(new URL("game", endpoint.href.replace(/\/?$/, "/")).href, { waitUntil: "domcontentloaded", timeout: 12000 });
+      await page.goto(new URL("game", endpoint.href.replace(/\/?$/, "/")).href, { waitUntil: "commit", timeout: 15000 });
       if (new URL(page.url()).pathname.endsWith("/join")) {
-        await page.locator('select[name="userId"]').selectOption(id.userId, { timeout: 8000 });
+        await page.locator('select[name="userId"]').selectOption(id.userId, { timeout: 12000 });
         const password = page.locator('input[name="password"]');
         if (await password.count()) await password.fill(id.accessKey);
         await page.locator('button[name="join"], button[type="submit"]').first().click({ timeout: 8000 });
       }
-      await page.waitForFunction(worldReady, undefined, { timeout: 18000 });
+      await page.waitForFunction(worldReady, undefined, { timeout: 30000 });
       const state = await this.#context.storageState();
       await writeFile(sessionFile, JSON.stringify(state), { mode: 0o600 });
       this.#page = page;

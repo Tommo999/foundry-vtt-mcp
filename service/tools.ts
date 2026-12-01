@@ -47,7 +47,7 @@ const outcome = withError(z.object({
     changes: z.array(z.object({
       action: z.enum(["create", "update", "delete"]), target: resultRef,
       changes: z.array(z.object({ field: z.string(), before: z.json(), after: z.json() })).optional(),
-      affected: z.array(recordRef).optional()
+      affected: z.array(recordRef).optional(), verification: z.literal("receipt").optional()
     })),
     error: errorSchema.optional()
   }))
@@ -61,8 +61,9 @@ const connection = withError(z.object({
 function wrap<Arguments>(handler: (args: Arguments) => Promise<unknown>) {
   return async (args: Arguments) => {
     try {
-      const structuredContent = { result: await handler(args) };
-      return { structuredContent, content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }] };
+      const serialized = JSON.stringify({ result: await handler(args) });
+      const structuredContent = JSON.parse(serialized) as Record<string, unknown>;
+      return { structuredContent, content: [{ type: "text" as const, text: serialized }] };
     } catch (caught) {
       const error = caught instanceof WorldError ? { code: caught.code, message: caught.message } :
         { code: "INTERNAL", message: "The service could not complete the operation." };

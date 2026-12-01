@@ -74,7 +74,7 @@ function visible(doc) {
 
 async function target(uuid, missingOkay = false) {
   let document;
-  try { document = await fromUuid(uuid); } catch { document = null; }
+  try { document = await foundry.utils.fromUuid(uuid); } catch { document = null; }
   if (visible(document)) return document;
   if (missingOkay) return null;
   fail("NOT_FOUND", "The record is unavailable to this Foundry user.");
@@ -114,6 +114,13 @@ function readableData(doc) {
     delete data.system.details.gm;
   }
   if (doc.documentName === "Macro" && !doc.isOwner) delete data.command;
+  if (doc.documentName === "JournalEntryPage" && !doc.isOwner && data.text) {
+    const content = document.createElement("template");
+    content.innerHTML = data.text.content ?? "";
+    for (const secret of content.content.querySelectorAll(".secret:not(.revealed)")) secret.remove();
+    data.text.content = content.innerHTML;
+    delete data.text.markdown;
+  }
   if (doc.documentName === "Token" && !visible(doc.baseActor)) delete data.actorId;
   return data;
 }
@@ -272,6 +279,9 @@ async function edit({ uuid, tokenActor, expectedRevision, patch, artwork }) {
   authorized(doc, "update");
   matchesRevision(doc, expectedRevision);
   const data = validateFields(doc.documentName, patch, "update");
+  if (doc.documentName === "Level" && Object.hasOwn(data, "background.src") && data["background.src"] !== null) {
+    data["background.src"] = await mapArt(data["background.src"]);
+  }
   if (data.folder) {
     const folder = await target(`Folder.${data.folder}`);
     const documentType = doc.documentName === "Folder" ? doc.type : doc.documentName;
@@ -305,6 +315,9 @@ async function create({ family, placeableType, parentUuid, data, sourceUuid, art
   if (source && !["Actor", "Item", "Macro", "JournalEntry"].includes(documentName)) fail("INVALID_ARGUMENT", "This record type cannot be copied by this tool.");
   if (source && (source.isIdentified === false || !Object.keys(readableData(source)).length)) fail("FORBIDDEN", "This user cannot copy the source data.");
   const overrides = validateFields(documentName, data, "create");
+  if (documentName === "Level" && Object.hasOwn(overrides, "background.src") && overrides["background.src"] !== null) {
+    overrides["background.src"] = await mapArt(overrides["background.src"]);
+  }
   const payload = source ? foundry.utils.mergeObject(readableData(source), foundry.utils.expandObject(overrides)) : foundry.utils.expandObject(overrides);
   if (source?.pack) {
     delete payload.folder;
@@ -326,6 +339,7 @@ async function create({ family, placeableType, parentUuid, data, sourceUuid, art
     delete prototype._id;
     Object.assign(payload, foundry.utils.mergeObject(prototype, payload));
     payload.actorLink ??= Boolean(actor.prototypeToken.actorLink);
+    payload.level ??= parent.initialLevel?.id;
   }
   if (artwork !== undefined) {
     if (documentName !== "Scene") fail("INVALID_ARGUMENT", "Artwork is a scene field.");
@@ -374,18 +388,19 @@ async function assignSpell({ actorUuid, tokenActor, entryUuid, expectedRevision,
   const entry = await target(entryUuid);
   const spell = await target(sourceUuid);
   if (actor.documentName !== "Actor" || entry.parent?.uuid !== actor.uuid || entry.type !== "spellcastingEntry" ||
-    spell.type !== "spell" || !entry.spells || spell.isRitual || (spell.isFocusSpell && !entry.isFocusPool) ||
+    spell.type !== "spell" || !entry.spells || entry.category === "items" || spell.isRitual || (spell.isFocusSpell && !entry.isFocusPool) ||
     (entry.isFocusPool && !spell.isFocusSpell)) fail("INVALID_ARGUMENT", "Select a compatible spellcasting entry on the receiving actor.");
   authorized(actor, "update");
   authorized(entry, "update");
   matchesRevision(entry, expectedRevision);
-  const heightenedRank = rank ?? (spell.parent?.uuid === actor.uuid ? spell.system.location.heightenedLevel : undefined);
+  const usesRank = !spell.isCantrip && !spell.isFocusSpell && (entry.isInnate || entry.isSpontaneous);
+  if (rank !== undefined && !usesRank) fail("INVALID_ARGUMENT", "Rank overrides apply to ranked innate and spontaneous spells.");
+  const heightenedRank = rank ?? spell.rank;
   if (rank !== undefined && rank < spell.baseRank) fail("INVALID_ARGUMENT", "The rank is lower than the spell's base rank.");
   const location = { value: entry.id };
-  if (heightenedRank !== undefined && heightenedRank !== null && !spell.isCantrip && !spell.isFocusSpell && (entry.isInnate || entry.isSpontaneous)) {
+  if (heightenedRank != null && usesRank) {
     location.heightenedLevel = heightenedRank;
   }
-  if (entry.isInnate) location.uses = { value: 1, max: 1 };
   if (spell.parent?.uuid === actor.uuid) {
     authorized(spell, "update");
     const patch = Object.fromEntries(Object.entries(location).map(([key, value]) => [`system.location.${key}`, value]));
@@ -424,12 +439,17 @@ async function plan({ operation, input }) {
   return plans[operation](input);
 }
 
-function archive(kind, userId = null) {
-  return game.journal.find(journal => {
+function archives(kind, userId = null) {
+  return game.journal.filter(journal => {
     const flag = journal.getFlag(MODULE, "internal");
-    return flag?.kind === kind && (kind !== "receipts" || flag.userId === userId);
-  });
+    if (flag?.kind !== kind) return false;
+    const ownership = journal.toObject().ownership ?? {};
+    if (Object.entries(ownership).some(([id, level]) => id !== userId && level > NONE && !game.users.get(id)?.isGM)) return false;
+    return kind === "log" || (flag.userId === userId && ownership[userId] === OWNER);
+  }).sort((first, second) => first.id.localeCompare(second.id));
 }
+
+function archive(kind, userId = null) { return archives(kind, userId)[0]; }
 
 async function provision({ userIds }) {
   if (!game.user.isGM) fail("FORBIDDEN", "A GM must provision the audit records.");
@@ -448,9 +468,9 @@ async function provision({ userIds }) {
 }
 
 function receipt({ receiptId }) {
-  const ledger = archive("receipts", game.user.id);
-  if (!ledger || !ledger.canUserModify(game.user, "update")) fail("AUDIT_UNAVAILABLE", "The GM must provision this user's receipt journal.");
-  return ledger.pages.get(receiptId)?.getFlag(MODULE, "receipt") ?? null;
+  const ledgers = archives("receipts", game.user.id).filter(ledger => ledger.canUserModify(game.user, "update"));
+  if (!ledgers.length) fail("AUDIT_UNAVAILABLE", "The GM must provision this user's receipt journal.");
+  return ledgers.map(ledger => ledger.pages.get(receiptId)?.getFlag(MODULE, "receipt")).find(Boolean) ?? null;
 }
 
 async function resultFor(steps) {
@@ -471,7 +491,7 @@ async function resultFor(steps) {
 async function commit({ operation, input, expectedPlan, receiptId, seal }) {
   const ledger = archive("receipts", game.user.id);
   if (!ledger || !ledger.canUserModify(game.user, "update")) fail("AUDIT_UNAVAILABLE", "The GM must provision this user's receipt journal.");
-  if (ledger.pages.has(receiptId)) fail("DUPLICATE", "A receipt already exists for this write.");
+  if (receipt({ receiptId })) fail("DUPLICATE", "A receipt already exists for this write.");
   const fresh = await plan({ operation, input });
   if (JSON.stringify(ordered(fresh)) !== JSON.stringify(ordered(expectedPlan))) fail("STALE", "The mutation changed after it was planned.");
   const ops = [];
@@ -517,18 +537,21 @@ async function recover({ expectedPlan }) {
 
 async function auditPublish({ rows }) {
   if (!game.user.isGM) fail("FORBIDDEN", "A GM must publish the Change Log.");
-  const log = archive("log");
+  const logs = archives("log");
+  const log = logs[0];
   if (!log) fail("AUDIT_UNAVAILABLE", "The Change Log has not been provisioned.");
-  const pages = rows.filter(row => !log.pages.has(row.id)).map(row => ({
+  const included = row => logs.some(journal => journal.pages.get(row.id)?.getFlag(MODULE, "audit")?.id === row.id);
+  const pages = rows.filter(row => !included(row)).map(row => ({
     _id: row.id, name: row.target?.name ?? row.id, type: "text", flags: { [MODULE]: { audit: row } }
   }));
   if (pages.length) await log.createEmbeddedDocuments("JournalEntryPage", pages, { keepId: true });
-  return rows.filter(row => log.pages.get(row.id)?.getFlag(MODULE, "audit")?.id === row.id).map(row => row.id);
+  return rows.filter(included).map(row => row.id);
 }
 
 async function auditList() {
   if (!game.user.isGM) fail("FORBIDDEN", "The Change Log is available to GMs.");
-  return (archive("log")?.pages.contents ?? []).map(page => page.getFlag(MODULE, "audit")).filter(Boolean)
+  const rows = archives("log").flatMap(journal => journal.pages.contents).map(page => page.getFlag(MODULE, "audit")).filter(Boolean);
+  return [...new Map(rows.map(row => [row.id, row])).values()]
     .sort((first, second) => second.at.localeCompare(first.at));
 }
 
