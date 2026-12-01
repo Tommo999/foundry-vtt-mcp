@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   package:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.repository == 'Tommo999/foundry-vtt-mcp-dev'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -32,7 +32,6 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          test "$(gh repo view --json visibility --jq .visibility)" = PRIVATE
           test "$RELEASE" = "v$(node -p 'require("./module/module.json").version')"
           test "$RELEASE" = "v$(node -p 'require("./package.json").version')"
           if gh release view "$RELEASE" >/dev/null 2>&1; then
@@ -43,7 +42,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm check
           pnpm test
-      - name: Sign in to the private registry
+      - name: Authenticate release publishing to GHCR
         run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       - name: Build and push the image
         shell: bash
@@ -59,16 +58,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bundle/foundry-mcp-quickstart"
-          cp -R module "$RUNNER_TEMP/bundle/foundry-mcp"
-          cp quickstart/{.env.example,.gitignore,README.md,compose.yaml,compose.linux-local.yaml} "$RUNNER_TEMP/bundle/foundry-mcp-quickstart/"
-          sed -i "s|^    image: .*|    image: $IMAGE_PIN|" "$RUNNER_TEMP/bundle/foundry-mcp-quickstart/compose.yaml"
-          cd "$RUNNER_TEMP/bundle"
-          zip -qr foundry-mcp-module.zip foundry-mcp
-          cp foundry-mcp-module.zip foundry-mcp-quickstart/
-          zip -qr foundry-mcp-quickstart.zip foundry-mcp-quickstart
+          bundle="$RUNNER_TEMP/bundle"
+          mkdir -p "$bundle/module" "$bundle/foundry-mcp-quickstart"
+          cp module/*.mjs LICENSE "$bundle/module/"
+          download="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$RELEASE/foundry-mcp-module.zip"
+          jq --arg download "$download" '. + {download: $download, license: "LICENSE"}' module/module.json > "$bundle/module.json"
+          cp "$bundle/module.json" "$bundle/module/module.json"
+          (cd "$bundle/module" && zip -q "$bundle/foundry-mcp-module.zip" ./*)
+          unzip -p "$bundle/foundry-mcp-module.zip" module.json | cmp "$bundle/module.json" -
+          unzip -p "$bundle/foundry-mcp-module.zip" LICENSE | cmp LICENSE -
+          cp quickstart/{.env.example,.gitignore,README.md,compose.yaml,compose.linux-local.yaml} LICENSE "$bundle/foundry-mcp-quickstart/"
+          sed -i "s|^    image: .*|    image: $IMAGE_PIN|" "$bundle/foundry-mcp-quickstart/compose.yaml"
+          cp "$bundle/foundry-mcp-module.zip" "$bundle/foundry-mcp-quickstart/"
+          (cd "$bundle" && zip -qr foundry-mcp-quickstart.zip foundry-mcp-quickstart)
       - name: Create a draft release
         run: |
           gh release create "$RELEASE" --target "$GITHUB_SHA" --title "Foundry VTT MCP $RELEASE" --draft \
-            --notes "Download foundry-mcp-quickstart.zip to connect Docker to an existing Foundry world. See the included README." \
-            "$RUNNER_TEMP/bundle/foundry-mcp-quickstart.zip" "$RUNNER_TEMP/bundle/foundry-mcp-module.zip"
+            --notes "Install or update the Foundry module using https://github.com/Tommo999/foundry-vtt-mcp-dev/releases/latest/download/module.json. Download foundry-mcp-quickstart.zip for the matching Docker Compose configuration." \
+            "$RUNNER_TEMP/bundle/module.json" "$RUNNER_TEMP/bundle/foundry-mcp-quickstart.zip" "$RUNNER_TEMP/bundle/foundry-mcp-module.zip"

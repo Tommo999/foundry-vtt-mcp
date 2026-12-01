@@ -14,10 +14,10 @@ Foundry VTT MCP connects an AI assistant to your existing Pathfinder 2e world in
 
 You’ll need a running Pathfinder 2e world, permission to install modules, and Docker with Compose. The project was tested with Foundry 14.371 and Pathfinder 2e 8.7.2. The quick-start runs the MCP service alongside your existing Foundry installation.
 
-1. Download and extract `foundry-mcp-quickstart.zip` from the [private GitHub releases](https://github.com/Tommo999/foundry-vtt-mcp-dev/releases).
-2. Install the bundled Foundry module and enable it in your world. Create a dedicated Gamemaster account for the MCP service.
+1. Download and extract `foundry-mcp-quickstart.zip` from the [latest GitHub release](https://github.com/Tommo999/foundry-vtt-mcp-dev/releases/latest).
+2. In Foundry Setup, open **Add-on Modules → Install Module** and paste the [Foundry MCP manifest URL](https://github.com/Tommo999/foundry-vtt-mcp-dev/releases/latest/download/module.json) into **Manifest URL**. Install the module, enable it in your world, and create a dedicated Gamemaster account for the MCP service.
 3. Copy `.env.example` to `.env`. Use the module’s **Copy MCP connection details** menu to get `FOUNDRY_URL`, `FOUNDRY_WORLD_ID`, and `FOUNDRY_USER_ID`. Set `FOUNDRY_PASSWORD` to the dedicated account’s Foundry access key.
-4. Sign in to the private container registry as described in the installation guide. Open a terminal in the extracted folder and run the two commands below.
+4. Open a terminal in the extracted folder and run the two commands below. Docker pulls the public image automatically.
 
 ```console
 docker compose up -d
@@ -70,3 +70,5 @@ Image uploads require HTTPS and shared managed storage. Image moves require shar
 ## Contributions
 
 Ideas, bug reports, documentation improvements, and code changes are welcome. Start with the [contribution guide](CONTRIBUTING.md) for local setup, testing, and what to include in a pull request.
+
+The project code is available under the [MIT License](LICENSE).

@@ -7,7 +7,7 @@
 | What you see | What to check |
 | --- | --- |
 | Docker cannot reach the engine | Start Docker Desktop or Docker Engine and run `docker compose ps`. |
-| Docker cannot pull the image | Confirm that your GitHub account has access to the private package and that you signed in to `ghcr.io`. |
+| Docker cannot pull the image | Check that Docker can reach `ghcr.io` and that your quick-start bundle is from a published release. |
 | The MCP service cannot reach Foundry | Use the URL the container can reach, including Foundry's port and any path prefix. Check the [platform examples](../quickstart/README.md#2-fill-in-env). |
 | Foundry rejects the sign-in | Recopy the world and user IDs. Verify the dedicated account’s access key in `.env`, then rerun `docker compose up -d`. |
 | The MCP client returns `401` | In the client’s HTTP header settings, enter `Authorization` with the value `Bearer YOUR_MCP_TOKEN` from the setup command. |

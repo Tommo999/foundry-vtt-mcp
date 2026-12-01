@@ -4,7 +4,13 @@ Use this bundle with a running Foundry 14 Pathfinder 2e world and Docker Desktop
 
 ## 1. Enable the Foundry module
 
-Unzip `foundry-mcp-module.zip` into the `Data/modules` directory in your Foundry user data folder. Check that the resulting path is `Data/modules/foundry-mcp/module.json`. Restart Foundry, launch your world, and enable **Foundry MCP** under **Game Settings → Manage Modules**.
+In Foundry Setup, open **Add-on Modules → Install Module**. Paste this address into **Manifest URL** and click **Install**.
+
+```text
+https://github.com/Tommo999/foundry-vtt-mcp-dev/releases/latest/download/module.json
+```
+
+Launch your world and enable **Foundry MCP** under **Game Settings → Manage Modules**.
 
 In **User Management**, create a dedicated **Gamemaster** account with its own access key. Keep using your regular account to play or manage the world. Open **Game Settings → Configure Settings → Module Settings → Foundry MCP → Copy MCP connection details**, choose the dedicated account, and copy its settings. [Foundry module installation guide](https://foundryvtt.com/article/modules/)
 
@@ -34,10 +40,9 @@ For HTTPS, use the hostname covered by the Foundry certificate. [Docker Desktop 
 
 ## 3. Start and connect
 
-Sign in to the private registry once with your GitHub username and a classic personal access token with `read:packages`. Enter the token when Docker prompts for the password. [GitHub Container Registry authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)
+Run these commands in the extracted quick-start folder. Docker pulls the public image automatically.
 
 ```console
-docker login ghcr.io --username YOUR_GITHUB_USERNAME
 docker compose up -d
 docker compose exec mcp node service/admin.ts setup
 ```
@@ -54,3 +59,10 @@ After Foundry verification succeeds, the last command prints the URL and an `Aut
 If the port is busy, set `MCP_CONNECT_PORT` in `.env` and run the same commands again. After changing a Foundry setting in `.env`, rerun `up -d` before running `setup`. Use `docker compose ps` to check the container and `docker compose logs --tail=40 mcp` to diagnose startup errors. Use the same `-f` options when managing a Linux installation that uses the override.
 
 This setup binds the MCP endpoint to the current computer. See the [operations guide](https://github.com/Tommo999/foundry-vtt-mcp-dev/blob/main/docs/operations.md) for HTTPS, optional shared artwork storage, and token revocation.
+
+## Update the module and service
+
+- **Foundry module.** Return to Foundry Setup and select **Check Update** for Foundry MCP under **Add-on Modules**, then apply the update. If you installed v0.2.0 from the old ZIP, back up your world and reinstall the module from the manifest URL once. If Setup says the module is already installed, uninstall the old module in Setup before installing it from the URL. Relaunch the world and check that the module is enabled. [Foundry module management](https://foundryvtt.com/article/modules/)
+- **Docker service.** Download the new quick-start ZIP and copy its Compose files into your existing quick-start folder. Keep your `.env` and any local overrides. Run `docker compose up -d` with your usual file arguments to apply the new image and reuse the existing state volume. [Latest release](https://github.com/Tommo999/foundry-vtt-mcp-dev/releases/latest)
+
+For a manual installation of this release, extract the contents of the bundled module ZIP into `Data/modules/foundry-mcp` in your Foundry user data folder. Check that `module.json` is directly in that folder, then restart Foundry.
