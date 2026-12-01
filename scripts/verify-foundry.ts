@@ -6,15 +6,20 @@ import { chromium } from "playwright";
 import { Engine } from "../service/engine.ts";
 import { WorldError, type World } from "../service/foundry.ts";
 import { Store } from "../service/storage.ts";
+import { report, requireWorld } from "./foundry-client.ts";
 
-const directory = await mkdtemp(join(tmpdir(), "foundry-live-recovery-"));
-const browser = await chromium.launch({
-  executablePath: process.env.FOUNDRY_TEST_BROWSER, headless: true,
-  args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
-});
+let directory: string | undefined;
+let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 let store: Store | undefined;
+let stage = "browser and world readiness";
+let recoveryRequestId: string | undefined;
 
 try {
+  directory = await mkdtemp(join(tmpdir(), "foundry-live-recovery-"));
+  browser = await chromium.launch({
+    executablePath: process.env.FOUNDRY_TEST_BROWSER, headless: true,
+    args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+  });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const endpoint = process.env.FOUNDRY_TEST_URL ?? "http://127.0.0.1:18000";
   await page.addInitScript(origin => {
@@ -37,8 +42,8 @@ try {
   }
 
   const status = await raw("status");
-  assert.equal(status.worldId, process.env.FOUNDRY_MCP_WORLD ?? "mcp-disposable");
-  assert.equal(status.gm, true);
+  requireWorld(status, process.env.FOUNDRY_MCP_WORLD ?? "mcp-disposable");
+  stage = "write recovery";
   const identity = { worldId: status.worldId, userId: status.userId };
   const { folderId } = await raw<{ folderId: string }>("provision", { userIds: [identity.userId] });
   assert.ok(folderId, "The Foundry MCP journal folder exists");
@@ -67,6 +72,7 @@ try {
   };
   store = new Store(directory);
   const requestId = `live-recovery-${Date.now()}`;
+  recoveryRequestId = requestId;
   const state = await new Engine(store, world).mutate(identity, requestId, [
     { operation: "patch", input: { uuid: fixture[0], expectedRevision: (await raw("read", { uuid: fixture[0] })).revision,
       patch: { "text.content": "<p>Committed by MCP</p>" } } },
@@ -85,12 +91,11 @@ try {
   assert.equal((await raw("read", { uuid: fixture[0] })).data.text.content, "<p>Later native edit</p>");
   assert.equal((await raw("read", { uuid: fixture[1] })).name, "Untouched second page");
   const remaining = store.unpublished(identity.worldId);
-  if (remaining.length) console.error("Outstanding audit items", await raw("auditPublish", { rows: remaining }));
+  if (remaining.length) await raw("auditPublish", { rows: remaining });
   const rows = (await raw("auditList")).filter((row: any) => row.requestId === requestId);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].verification, "receipt");
-  console.log(`Committed Foundry receipt recovered exactly once after response loss and a later native edit. Request ${requestId}.`);
-
+  stage = "Change Log reload";
   await page.reload({ waitUntil: "commit", timeout: 35000 });
   await waitReady();
   const reopened = await evaluate(async ({ requestId, journalRequest, journalUUID }) => {
@@ -107,9 +112,11 @@ try {
   assert.equal(reopened.recoveredRows, 1);
   if (process.env.FOUNDRY_TEST_JOURNAL_REQUEST) assert.equal(reopened.journalRows, 1);
   if (process.env.FOUNDRY_TEST_JOURNAL_UUID) assert.equal(reopened.content, "<p>Edited through MCP</p>");
-  console.log("The Foundry Change Log menu rendered the saved entry after reopening the world.");
+  report({ check: "recovery", world: status.worldId, requestId, checks: ["lost response recovered exactly once", "later native edit preserved", "Change Log rendered after reload"] });
+} catch (error) {
+  report({ check: "recovery", stage, requestId: recoveryRequestId }, error);
 } finally {
   store?.close();
-  await browser.close();
-  await rm(directory, { recursive: true, force: true });
+  await browser?.close();
+  if (directory) await rm(directory, { recursive: true, force: true });
 }

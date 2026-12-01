@@ -8,5 +8,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["service/*.ts"]
+  "include": ["service/*.ts", "scripts/foundry-client.ts", "scripts/verify-journal-filing.ts"]
 }

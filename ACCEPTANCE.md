@@ -30,6 +30,10 @@ MCP writes are serialized. The live stale check covers a native change made befo
 
 ## Repeat the live checks
 
+Run `pnpm verify:journal-filing` on the Docker host to deploy only the disposable stack’s MCP sidecar and verify both managed and ordinary journal placement. Use the stack’s published endpoint, an existing GM token, and the usual TLS environment. The command checks readiness, deletes its own empty fixtures after previewing them, and emits one JSON summary with elapsed time and request IDs. Use `pnpm --silent verify:journal-filing` to omit pnpm’s command banner, or add `--verbose` for deployment and failure details.
+
+Look up PF2e templates in the installed compendium first. Consult the primary rules or API source when the live records leave a question open.
+
 Set `FOUNDRY_MCP_TOKEN` from the disposable world's managed GM and `NODE_EXTRA_CA_CERTS` if the test endpoint uses a private certificate. Run `node scripts/acceptance.ts` against `FOUNDRY_MCP_ENDPOINT`, which defaults to loopback HTTPS. Set `FOUNDRY_MCP_TEST_ARTWORK` to an existing Data path to check artwork persistence. Set `FOUNDRY_MCP_ACCEPTANCE_MODE=journal` to exercise just the journal milestone.
 
 Run `node scripts/verify-foundry.ts` to inject a lost acknowledgement after a real Foundry commit. The script reopens its SQLite ledger, reconciles the receipt, and renders the Foundry Change Log after a browser reload. It uses a separate reviewing GM session on the disposable world. Set `FOUNDRY_TEST_BROWSER` to an installed Chromium executable if Playwright's bundled browser is unavailable. You can also set `FOUNDRY_TEST_JOURNAL_REQUEST` and `FOUNDRY_TEST_JOURNAL_UUID` to the matching values emitted by the journal acceptance run.
