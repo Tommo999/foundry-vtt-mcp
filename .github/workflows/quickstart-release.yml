@@ -17,11 +17,12 @@ concurrency:
 
 jobs:
   package:
-    if: github.ref == 'refs/heads/main' && github.repository == 'Tommo999/foundry-vtt-mcp-dev'
+    if: github.ref == 'refs/heads/main' && github.repository == 'Tommo999/foundry-vtt-mcp'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE: ${{ inputs.version }}
+      IMAGE_NAME: ghcr.io/tommo999/foundry-vtt-mcp-dev
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -34,8 +35,8 @@ jobs:
           [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$RELEASE" = "v$(node -p 'require("./module/module.json").version')"
           test "$RELEASE" = "v$(node -p 'require("./package.json").version')"
-          if gh release view "$RELEASE" >/dev/null 2>&1; then
-            echo "The release already exists."
+          if draft="$(gh release view "$RELEASE" --json isDraft --jq .isDraft 2>/dev/null)" && [[ "$draft" != true ]]; then
+            echo "The release has already been published."
             exit 1
           fi
           npm install --global pnpm@11.25.0
@@ -48,12 +49,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker buildx build --platform linux/amd64 --push \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            --tag "$image:$RELEASE" --metadata-file "$RUNNER_TEMP/image.json" .
+            --tag "$IMAGE_NAME:$RELEASE" --metadata-file "$RUNNER_TEMP/image.json" .
           digest="$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/image.json")"
-          echo "IMAGE_PIN=$image@$digest" >> "$GITHUB_ENV"
+          echo "IMAGE_PIN=$IMAGE_NAME@$digest" >> "$GITHUB_ENV"
       - name: Package the module and quick-start
         shell: bash
         run: |
@@ -71,8 +71,16 @@ jobs:
           sed -i "s|^    image: .*|    image: $IMAGE_PIN|" "$bundle/foundry-mcp-quickstart/compose.yaml"
           cp "$bundle/foundry-mcp-module.zip" "$bundle/foundry-mcp-quickstart/"
           (cd "$bundle" && zip -qr foundry-mcp-quickstart.zip foundry-mcp-quickstart)
-      - name: Create a draft release
+      - name: Stage the draft release
+        shell: bash
         run: |
-          gh release create "$RELEASE" --target "$GITHUB_SHA" --title "Foundry VTT MCP $RELEASE" --draft \
-            --notes "Install or update the Foundry module using https://github.com/Tommo999/foundry-vtt-mcp-dev/releases/latest/download/module.json. Download foundry-mcp-quickstart.zip for the matching Docker Compose configuration." \
-            "$RUNNER_TEMP/bundle/module.json" "$RUNNER_TEMP/bundle/foundry-mcp-quickstart.zip" "$RUNNER_TEMP/bundle/foundry-mcp-module.zip"
+          set -euo pipefail
+          notes="Install or update the Foundry module using $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest/download/module.json. Download foundry-mcp-quickstart.zip for the matching Docker Compose configuration."
+          assets=("$RUNNER_TEMP/bundle/module.json" "$RUNNER_TEMP/bundle/foundry-mcp-quickstart.zip" "$RUNNER_TEMP/bundle/foundry-mcp-module.zip")
+          if draft="$(gh release view "$RELEASE" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            test "$draft" = true
+            gh release edit "$RELEASE" --target "$GITHUB_SHA" --notes "$notes"
+            gh release upload "$RELEASE" --clobber "${assets[@]}"
+          else
+            gh release create "$RELEASE" --target "$GITHUB_SHA" --title "Foundry VTT MCP $RELEASE" --draft --notes "$notes" "${assets[@]}"
+          fi
