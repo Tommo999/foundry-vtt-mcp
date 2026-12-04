@@ -41,7 +41,10 @@ function tokenHash(token: string) {
 export class Store {
   #db: DatabaseSync;
 
-  constructor(directory = stateDirectory) {
+  #retainAuditContent: boolean;
+
+  constructor(directory = stateDirectory, retainAuditContent = true) {
+    this.#retainAuditContent = retainAuditContent;
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.#db = new DatabaseSync(join(directory, "mcp.sqlite"));
     this.#db.exec(`
@@ -106,7 +109,7 @@ export class Store {
       this.#db.prepare("UPDATE requests SET body = ? WHERE worldId = ? AND userId = ? AND requestId = ?")
         .run(JSON.stringify(request), request.worldId, request.userId, request.requestId);
       const insert = this.#db.prepare("INSERT OR IGNORE INTO audit (id, worldId, body) VALUES (?, ?, ?)");
-      for (const row of audit) insert.run(row.id, row.worldId, JSON.stringify(row));
+      for (const row of this.#retainAuditContent ? audit : []) insert.run(row.id, row.worldId, JSON.stringify(row));
       this.#db.exec("COMMIT");
     } catch (error) {
       this.#db.exec("ROLLBACK");
@@ -132,7 +135,7 @@ export class Store {
         INSERT INTO asset_jobs VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(worldId, userId, requestId) DO UPDATE SET body = excluded.body
       `).run(job.worldId, job.userId, job.requestId, job.id, JSON.stringify(job));
-      if (audit) this.#db.prepare("INSERT OR IGNORE INTO audit (id, worldId, body) VALUES (?, ?, ?)")
+      if (audit && this.#retainAuditContent) this.#db.prepare("INSERT OR IGNORE INTO audit (id, worldId, body) VALUES (?, ?, ?)")
         .run(audit.id, audit.worldId, JSON.stringify(audit));
       this.#db.exec("COMMIT");
     } catch (error) {

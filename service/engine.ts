@@ -18,9 +18,16 @@ export class Engine {
   #queue = new Map<string, Promise<unknown>>();
   #provisioned = new Set<string>();
 
-  constructor(store: Store, world: World) { this.store = store; this.world = world; }
+  #schedule?: Engine["runSerialized"];
 
-  runSerialized<T>(worldId: string, fn: () => Promise<T>) {
+  constructor(store: Store, world: World, schedule?: Engine["runSerialized"]) {
+    this.#schedule = schedule;
+    this.store = store;
+    this.world = world;
+  }
+
+  runSerialized<T>(worldId: string, fn: () => Promise<T>): Promise<T> {
+    if (this.#schedule) return this.#schedule(worldId, fn);
     const previous = this.#queue.get(worldId) ?? Promise.resolve();
     const run = previous.then(fn);
     const tail = run.catch(() => {});

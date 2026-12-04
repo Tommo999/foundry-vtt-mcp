@@ -12,7 +12,8 @@ import { stateDirectory, Store } from "./storage.ts";
 import { buildTools } from "./tools.ts";
 
 const store = new Store();
-const world = new Foundry(await loadConfig());
+const config = await loadConfig();
+const world = new Foundry(config);
 const engine = new Engine(store, world);
 const assets = new Assets(engine, process.env.ASSET_STORE_ROOT);
 const hosts = new Set((process.env.MCP_ALLOWED_HOSTS ?? "127.0.0.1:18443,localhost:18443").split(",").map(value => value.trim().toLowerCase()));
@@ -66,6 +67,15 @@ server.listen(Number(process.env.MCP_PORT ?? 18443), process.env.MCP_LISTEN_ADDR
   const address = server.address();
   if (typeof address === "object" && address) console.log(`Foundry MCP listening on port ${address.port}.`);
 });
+let stopManaged: (() => Promise<void>) | undefined;
+if (process.env.MCP_MANAGED_ENABLED === "1") {
+  try {
+    const { startManaged } = await import("./managed.ts");
+    stopManaged = startManaged(config, engine);
+  } catch {
+    console.error("Managed MCP could not start. Verify its URL, credentials, state directory, and TLS configuration.");
+  }
+}
 let reconciling = false;
 const timer = setInterval(() => {
   if (reconciling) return;
@@ -77,7 +87,7 @@ const timer = setInterval(() => {
 function shutdown() {
   clearInterval(timer);
   server.close(() => {
-    void world.close().finally(() => store.close());
+    void Promise.allSettled([world.close(), stopManaged?.()]).finally(() => store.close());
   });
 }
 process.on("SIGTERM", shutdown);

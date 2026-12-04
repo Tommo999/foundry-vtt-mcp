@@ -64,12 +64,14 @@ class Session {
   #identity: ConfiguredIdentity;
   #endpoint: URL;
   #environmentIdentity: boolean;
+  #worldReadyTimeout: number;
   #opening?: Promise<Page>;
 
-  constructor(identity: ConfiguredIdentity, endpoint: URL, environmentIdentity: boolean) {
+  constructor(identity: ConfiguredIdentity, endpoint: URL, environmentIdentity: boolean, worldReadyTimeout: number) {
     this.#identity = identity;
     this.#endpoint = endpoint;
     this.#environmentIdentity = environmentIdentity;
+    this.#worldReadyTimeout = worldReadyTimeout;
   }
 
   async call<T>(browser: Browser, method: string, args: unknown): Promise<T> {
@@ -85,6 +87,20 @@ class Session {
         const current = await bridge.call("status", {});
         if (current.value?.worldId !== identity.worldId || current.value?.userId !== identity.userId) {
           return { error: { code: "WORLD_UNAVAILABLE", message: "The running world or signed-in user does not match this credential." } };
+        }
+        const managed = (globalThis as any).FoundryMcpManaged;
+        if (method.startsWith("managed:")) {
+          if (!managed || !current.value?.fullGm) {
+            return { error: { code: "WORLD_UNAVAILABLE", message: "Managed access is unavailable." } };
+          }
+          if (method === "managed:authority") return { value: await managed.authority(args) };
+          if (method === "managed:take") return { value: managed.take() };
+          if (method === "managed:membership") return { value: managed.membership() };
+          if (method === "managed:complete") {
+            const response = args as { key: string; result: unknown };
+            managed.complete(response.key, response.result);
+            return { value: null };
+          }
         }
         return method === "status" ? current : bridge.call(method, args);
       }, { method, args, identity: { worldId: this.#identity.worldId, userId: this.#identity.userId } });
@@ -144,7 +160,7 @@ class Session {
         await page.waitForURL(url => /\/game\/?$/.test(url.pathname), { timeout: 12000, waitUntil: "commit" });
       }
       guidance = "Launch the expected world and enable the Foundry MCP module in Manage Modules.";
-      await page.waitForFunction(worldReady, undefined, { timeout: 30000 });
+      await page.waitForFunction(worldReady, undefined, { timeout: this.#worldReadyTimeout });
       if (!this.#environmentIdentity) {
         const state = await this.#context.storageState();
         await writeFile(sessionFile, JSON.stringify(state), { mode: 0o600 });
@@ -155,6 +171,12 @@ class Session {
       await this.close();
       throw new WorldError("WORLD_UNAVAILABLE", guidance);
     }
+  }
+
+  async logout() {
+    if (!this.#page || this.#page.isClosed()) return;
+    await this.#page.evaluate(() => (globalThis as any).game?.logOut());
+    await this.#page.waitForURL(url => url.pathname.endsWith("/join"), { timeout: 5000, waitUntil: "commit" });
   }
 
   async close() {
@@ -177,10 +199,12 @@ export class Foundry implements World {
   #endpoint: URL;
   #sessions = new Map<string, Session>();
   #browser?: Promise<Browser>;
+  #worldReadyTimeout: number;
 
-  constructor(config: Config) {
+  constructor(config: Config, foundryUrl = process.env.FOUNDRY_URL ?? "http://127.0.0.1:18000", worldReadyTimeout = 30000) {
     this.#config = config;
-    this.#endpoint = foundryEndpoint(process.env.FOUNDRY_URL ?? "http://127.0.0.1:18000");
+    this.#worldReadyTimeout = worldReadyTimeout;
+    this.#endpoint = foundryEndpoint(foundryUrl);
   }
 
   auditGm(worldId: string) {
@@ -196,10 +220,10 @@ export class Foundry implements World {
     if (!configured) throw new WorldError("WORLD_UNAVAILABLE", "This Foundry identity has no managed session.");
     let session = this.#sessions.get(key);
     if (!session) {
-      session = new Session(configured, this.#endpoint, this.#config.environmentIdentity === true);
+      session = new Session(configured, this.#endpoint, this.#config.environmentIdentity === true, this.#worldReadyTimeout);
       this.#sessions.set(key, session);
     }
-    this.#browser ??= chromium.launch({ headless: true, args: ["--disable-dev-shm-usage"] }).then(browser => {
+    this.#browser ??= chromium.launch({ headless: true, executablePath: process.env.FOUNDRY_BROWSER_EXECUTABLE, args: ["--disable-dev-shm-usage"] }).then(browser => {
       browser.on("disconnected", () => {
         this.#browser = undefined;
         this.#sessions.clear();
@@ -212,5 +236,8 @@ export class Foundry implements World {
     return session.call<T>(await this.#browser, method, args);
   }
 
-  async close() { await (await this.#browser)?.close(); }
+  async close(logout = false) {
+    if (logout) await Promise.allSettled([...this.#sessions.values()].map(session => session.logout()));
+    await (await this.#browser)?.close();
+  }
 }

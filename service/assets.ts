@@ -343,6 +343,11 @@ export class Assets {
     });
   }
 
+  uploadIdentity(token: string, claimed: boolean): Identity {
+    const { worldId, userId } = this.#jobFromTicket(token, claimed);
+    return { worldId, userId };
+  }
+
   uploadStatus(token: string) {
     const job = this.#jobFromTicket(token, true);
     if (!job.claimed || job.expires <= Date.now()) fail("UPLOAD_EXPIRED", "Check the request ID in Foundry MCP for final results.");

@@ -99,7 +99,8 @@ async function selectedFiles(request: IncomingMessage) {
   catch { throw new WorldError("BATCH_LIMIT", "Select between 1 and 20 images."); }
 }
 
-export async function handleUpload(assets: Assets, request: IncomingMessage, response: ServerResponse) {
+export async function handleUpload(assets: Assets, request: IncomingMessage, response: ServerResponse, trustedTls = false,
+  authorize?: (token: string, claimed: boolean, response: ServerResponse) => Promise<void>) {
   response.setHeader("Cache-Control", "no-store");
   response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("X-Content-Type-Options", "nosniff");
@@ -108,7 +109,7 @@ export async function handleUpload(assets: Assets, request: IncomingMessage, res
     if (!response.destroyed) response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(payload));
   };
   try {
-    if (!(request.socket instanceof TLSSocket)) throw new WorldError("FORBIDDEN", "Browser uploads require HTTPS.");
+    if (!trustedTls && !(request.socket instanceof TLSSocket)) throw new WorldError("FORBIDDEN", "Browser uploads require HTTPS.");
     const path = request.url;
     if (request.method === "GET" && (path === "/asset-upload" || path === "/asset-upload.js")) {
       const html = path === "/asset-upload";
@@ -117,6 +118,7 @@ export async function handleUpload(assets: Assets, request: IncomingMessage, res
     }
     const token = request.headers.authorization?.match(/^Upload ([a-f0-9]{32}\.[a-f0-9]{64})$/)?.[1];
     if (!token) throw new WorldError("FORBIDDEN", "Open a valid Foundry MCP upload link.");
+    await authorize?.(token, path !== "/asset-upload/claim", response);
     const index = path?.match(/^\/asset-upload\/file\/(\d{1,2})$/)?.[1];
     if (request.method === "POST" && path === "/asset-upload/claim") {
       send(200, await assets.claim(token, await selectedFiles(request)));

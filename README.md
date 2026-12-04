@@ -29,6 +29,8 @@ The second command verifies the Foundry connection and prints the URL and author
 
 [Full installation instructions](quickstart/README.md) · [Troubleshooting, HTTPS, and shared artwork storage](docs/operations.md)
 
+For optional remote connections approved from inside Foundry, see the [Managed MCP access guide](docs/managed-access.md).
+
 ## Tools
 
 These are the prompts you can type into a connected AI assistant. For a task that spans several steps, the assistant may look up a record or preview a change before calling the tool shown.

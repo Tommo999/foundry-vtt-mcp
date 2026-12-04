@@ -1,3 +1,4 @@
+import { managedBridge, registerManagedAccess } from "./managed-access.mjs";
 import { reviewMacros, setMacroApproval, worldMethods } from "./world.mjs";
 
 const MODULE = "foundry-mcp";
@@ -167,6 +168,7 @@ class MacroApprovals extends foundry.applications.api.ApplicationV2 {
 }
 
 Hooks.once("init", () => {
+  registerManagedAccess();
   game.settings.registerMenu(MODULE, "changeLog", {
     name: "Change Log", label: "Open Change Log", hint: "Review changes written through Foundry MCP.",
     icon: "fa-solid fa-list", restricted: true, type: ChangeLog
@@ -184,6 +186,7 @@ Hooks.once("init", () => {
 });
 
 Hooks.once("ready", () => {
+  Object.defineProperty(globalThis, "FoundryMcpManaged", { value: managedBridge });
   Object.defineProperty(globalThis, "FoundryMcp", {
     value: Object.freeze({
       async call(method, args) {

@@ -31,3 +31,13 @@ For a same-computer HTTP test, set `MCP_LOCAL_HTTP=1` and retain `MCP_BIND_IP=12
 The Windows data drive on the development host uses exFAT. The test stack stores Foundry's configuration, worlds, systems, and managed artwork in Linux Docker volumes. Stop it with `docker compose --profile mcp stop` to preserve the test data. See the [acceptance checklist](../ACCEPTANCE.md) for live checks.
 
 To package a release from `main`, run the **Quick-start release** GitHub Actions workflow with the tag matching the module and Node package versions. It builds the versioned image and creates a draft with the manifest, module ZIP, and digest-pinned Compose bundle. Verify that the ZIP includes the same manifest as the standalone asset and that its download URL points at that release. Publish verified stable drafts as **latest** so Foundry’s manifest URL resolves to the current stable version.
+
+## Managed MCP verification
+
+Use the disposable world on Foundry 14.371. Run `node --test test/managed-oauth.test.ts` for OAuth discovery, PKCE, token rotation, and revocation persistence. It uses a temporary state directory and a loopback listener.
+
+For the Foundry authority and HTTPS smoke tests, set `FOUNDRY_TEST_IDENTITIES` to the isolated stack's `identities.json` and optionally set `FOUNDRY_TEST_BROWSER` to a local Chromium executable. Stop the disposable sidecar before the smoke test if it is using the test GM or managed listener port. Run `node scripts/verify-managed-authority.mjs` to check sender attribution and role changes.
+
+Set `FOUNDRY_TEST_TLS_CERT` and `FOUNDRY_TEST_TLS_KEY` to the private test fixtures for the loopback HTTPS endpoint. If the certificate is a local development certificate, set `NODE_EXTRA_CA_CERTS` to the trusted test CA. Run `node scripts/verify-managed-mcp.mjs` for the TypeScript MCP SDK flow. The script starts its own listener, signs in to the disposable Foundry world, pairs through the actual module UI, verifies a private GM read and document writes, and checks revocation. It removes its temporary reviewer and journals.
+
+For shared-volume asset verification, build the current test image with `docker build -t foundry-mcp-managed:verify .`. Set `FOUNDRY_TEST_MANAGED_IMAGE` to that tag and rerun the HTTPS smoke test. It attaches to the disposable Docker network and asset volume, then checks an image upload, image view and search, and refusal to browse outside the test world's asset folder.
