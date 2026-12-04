@@ -2,7 +2,7 @@ name: foundry-mcp
 
 services:
   mcp:
-    image: ghcr.io/tommo999/foundry-vtt-mcp-dev:v0.3.0
+    image: ghcr.io/tommo999/foundry-vtt-mcp-dev:v0.4.0
     init: true
     shm_size: 512mb
     restart: unless-stopped

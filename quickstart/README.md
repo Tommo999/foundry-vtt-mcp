@@ -2,6 +2,8 @@
 
 Use this bundle with a running Foundry 14 Pathfinder 2e world and Docker Desktop on Windows or Docker Engine with the Compose plugin on Linux. The bundle starts the MCP service and stores its state in a Docker volume. Your existing Foundry installation continues to host the world.
 
+For optional remote OAuth connections approved inside Foundry, see the [managed access guide](https://github.com/Tommo999/foundry-vtt-mcp/blob/main/docs/managed-access.md).
+
 ## 1. Enable the Foundry module
 
 In Foundry Setup, open **Add-on Modules → Install Module**. Paste this address into **Manifest URL** and click **Install**.
