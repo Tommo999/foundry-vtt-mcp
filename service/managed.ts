@@ -9,16 +9,68 @@ import { MANAGED, managedPath } from "./asset-files.ts";
 import { Engine } from "./engine.ts";
 import { Foundry, identitySchema, WorldError, type Config, type World } from "./foundry.ts";
 import { managedOAuth } from "./managed-oauth.ts";
-import { ManagedStore, type Grant } from "./managed-storage.ts";
+import { approvalAllowed, ManagedStore, type Grant } from "./managed-storage.ts";
+import { PlayerLink } from "./player-link.ts";
 import { stateDirectory, Store, type Identity } from "./storage.ts";
 import { buildTools } from "./tools.ts";
 
-type Authority = { ready: boolean; worldId: string; executorId: string; worldKey: string; fullGm: boolean };
+type Authority = { ready: boolean; worldId: string; executorId: string; worldKey: string; fullGm: boolean; exists: boolean; role: number | null };
 type Decision = { key: string; action: "list" | "approve" | "deny" | "revoke"; id: string; approverId: string };
 
 const loopback = new Set(["127.0.0.1", "::1"]);
 const unavailable = () => new WorldError("WORLD_UNAVAILABLE", "Managed Foundry access is unavailable.");
 const forbidden = () => new WorldError("FORBIDDEN", "The managed connection is no longer authorized.");
+
+const deniedPlayerMethods = new Set(["run_macro", "macroPlan", "macroRun", "macroReceipt", "browseAssets", "searchAssets", "viewAsset", "assetAuthority", "assetReferences", "auditList"]);
+export function playerRoute(method: string): "deny" | "executor" | "player" {
+  return deniedPlayerMethods.has(method) ? "deny" : ["provision", "auditPublish", "auditGm"].includes(method) ? "executor" : "player";
+}
+export function playerIdentities(worldId: string, account: Identity, grants: Grant[]) {
+  return worldId === account.worldId ? [...new Set([account.userId, ...grants.filter(g => g.state === "active" && g.worldId === worldId && g.access === "player" && g.playerId).map(g => g.playerId!)])] : [];
+}
+export function playerProvisionArgs(args: unknown, account: Identity, grants: Grant[]) {
+  return { ...args as object, userIds: playerIdentities(account.worldId, account, grants) };
+}
+export function visibleGrants(grants: Grant[], approver: { id: string; fullGm: boolean }) {
+  return approver.fullGm ? grants : grants.filter(g => g.access === "player" && (g.playerId === approver.id || (!g.playerId && g.state === "pending")));
+}
+export function decisionAllowed(grant: Grant, action: "approve" | "deny" | "revoke", approver: { id: string; fullGm: boolean; exists: boolean }) {
+  if ((action === "approve" || action === "deny") && grant.playerId && grant.playerId !== approver.id) return false;
+  return action === "approve" ? approvalAllowed(grant, approver) :
+    approver.fullGm || (grant.access === "player" && approver.exists && (action === "deny" || grant.playerId === approver.id));
+}
+
+export async function playerLinkRoute(request: IncomingMessage, response: ServerResponse, link: Pick<PlayerLink, "authenticate" | "next" | "result">, origins: Set<string>, waitMs = 25000): Promise<boolean> {
+  const path = new URL(request.url ?? "/", "http://localhost").pathname;
+  if (path !== "/player-link/next" && path !== "/player-link/result") return false;
+  response.setHeader("Cache-Control", "no-store");
+  const origin = request.headers.origin;
+  if (!origin || !origins.has(origin)) { response.writeHead(403).end(); return true; }
+  response.setHeader("Access-Control-Allow-Origin", origin);
+  response.setHeader("Vary", "Origin");
+  response.setHeader("Access-Control-Allow-Headers", "authorization, content-type");
+  response.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  if (request.method === "OPTIONS") { response.writeHead(204).end(); return true; }
+  const token = request.headers.authorization?.match(/^Bearer ([A-Za-z0-9._~-]{1,4096})$/i)?.[1];
+  const grant = token && link.authenticate(token);
+  if (!grant) { response.setHeader("WWW-Authenticate", "Bearer"); response.writeHead(401).end(); return true; }
+  const json = (status: number, value: unknown) => response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(value));
+  if (path === "/player-link/next" && request.method === "GET") {
+    const job = await link.next(grant, waitMs);
+    if (job) json(200, job); else response.writeHead(204).end();
+  } else if (path === "/player-link/result" && request.method === "POST") {
+    try {
+      let body = "";
+      for await (const chunk of request) { body += chunk; if (body.length > 1_000_000) throw new Error("Body too large"); }
+      const data = JSON.parse(body);
+      if (!data || typeof data !== "object" || Array.isArray(data) || typeof data.id !== "string" || !data.id ||
+          (data.error !== undefined && (!data.error || typeof data.error.code !== "string" || typeof data.error.message !== "string")) ||
+          (!("result" in data) && !data.error)) throw new Error("Invalid result");
+      if (link.result(grant, data.id, data)) json(200, { ok: true }); else json(404, { error: "Unknown job." });
+    } catch { json(400, { error: "Invalid body." }); }
+  } else response.writeHead(405).end();
+  return true;
+}
 
 function configuration(legacy: Config) {
   const env = process.env;
@@ -55,6 +107,7 @@ function configuration(legacy: Config) {
 export function startManaged(legacy: Config, legacyEngine: Engine) {
   const cfg = configuration(legacy);
   const store = new ManagedStore(cfg.directory);
+  const playerLink = new PlayerLink(store);
   const receipts = new Store(cfg.directory, false);
   const { account, foundryUrl, endpoint } = cfg;
   store.bind(JSON.stringify([foundryUrl.href, account.worldId, account.userId, endpoint.href]));
@@ -79,9 +132,11 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
 
   async function eligible(grant: Grant) {
     if (!grant.approverId || grant.state !== "active" || grant.worldId !== account.worldId || grant.executorId !== account.userId) return false;
-    const state = await authority(grant.approverId);
-    if (!state.fullGm) {
+    const state = await authority(grant.access === "player" ? grant.playerId : grant.approverId);
+    if ((grant.access === "player" && (!grant.playerId || !state.exists || state.fullGm || state.role === null || state.role === 4)) ||
+        (grant.access !== "player" && !state.fullGm)) {
       store.revokeIneligible(grant);
+      playerLink.close(grant.id, "role-loss");
       closeStreams(grant.id);
       return false;
     }
@@ -115,13 +170,22 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
   const managedWorld: World = {
     auditGm: id => foundry.auditGm(id),
     worlds: () => foundry.worlds(),
-    identities: id => foundry.identities(id),
+    identities: id => playerIdentities(id, account, store.active()),
     async call<T>(identity: Identity, method: string, args: unknown = {}) {
       if (identity.userId === account.userId && ["provision", "auditPublish"].includes(method)) {
         await authority();
-        return foundry.call<T>(account, method, args);
+        return foundry.call<T>(account, method, method === "provision" ? playerProvisionArgs(args, account, store.active()) : args);
       }
       if (identity.worldId !== account.worldId) throw forbidden();
+      const currentGrant = store.get(identity.userId);
+      if (currentGrant?.access === "player") {
+        const grant = await requireGrant(identity);
+        const route = playerRoute(method);
+        if (route === "deny") throw forbidden();
+        if (route === "player") return await playerLink.call(grant, method, args) as T;
+        if (method === "provision") args = playerProvisionArgs(args, account, store.active());
+        return foundry.call<T>(account, method, args);
+      }
       if (method === "recover" || method === "receipt") {
         await authority();
         return foundry.call<T>(account, method, args);
@@ -167,6 +231,7 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
     if (request.headers.host?.toLowerCase() !== endpoint.host.toLowerCase() || url.origin !== endpoint.origin) {
       return reply(response, 403, "Disallowed host.");
     }
+    if (await playerLinkRoute(request, response, playerLink, new Set((process.env.MCP_MANAGED_PLAYER_ORIGINS ?? "").split(",").map(x => x.trim()).filter(Boolean)))) return;
     if (await oauth.route(url.pathname, request, response)) return;
     if (request.headers.origin && request.headers.origin !== endpoint.origin) return reply(response, 403, "Disallowed origin.");
     if (cfg.assetStore && isUploadPath(url.pathname)) {
@@ -186,7 +251,7 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
     const identity = { worldId: account.worldId, userId: grant.id };
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     const server = buildTools(engine, identity, assets, endpoint.origin, {
-      assets: Boolean(cfg.assetStore),
+      assets: Boolean(cfg.assetStore) && grant.access !== "player", player: grant.access === "player",
       async authorize(args) {
         const current = await requireGrant(identity);
         const input = args as { sourcePath?: string; destinationFolder?: string };
@@ -219,13 +284,20 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
       if (closing) return;
       const { key, action, id, approverId } = request;
       let result: unknown = { error: "The connection is no longer available for this action." };
-      if ((await authority(approverId)).fullGm) {
+      const approver = await authority(approverId);
+      const grant = action === "list" ? undefined : store.get(id);
+      if (action === "list" ? approver.exists : grant && decisionAllowed(grant, action, { ...approver, fullGm: approver.fullGm || approver.role === 4, id: approverId })) {
         if (action === "list") {
-          result = { grants: store.list().map(({ transaction, executorId, pairing, ...grant }) =>
+          result = { grants: visibleGrants(store.list(), { id: approverId, fullGm: approver.fullGm }).map(({ transaction, executorId, pairing, linkHash, ...grant }) =>
             ({ ...grant, pairing: grant.state === "pending" ? pairing : undefined })) };
-        } else if (store.decide(id, action, approverId)) {
-          if (action === "revoke") closeStreams(id);
-          result = { ok: true };
+        } else if (grant && store.decide(id, action, approverId)) {
+          if (action === "revoke") { playerLink.close(id, "revoked"); closeStreams(id); }
+          result = action === "approve" && grant.access === "player"
+            ? { ok: true, linkToken: playerLink.issue(id) } : { ok: true };
+          if (action === "approve" && grant.access === "player") {
+            try { await foundry.call(account, "provision", playerProvisionArgs({}, account, store.active())); }
+            catch { console.error("Player receipt provisioning is pending."); }
+          }
         }
       }
       await foundry.call(account, "managed:complete", { key, result });
@@ -235,8 +307,12 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
     const active = new Set<string>();
     for (const grant of store.active()) {
       if (grant.state !== "active") continue;
-      if (!grant.approverId || !members.includes(grant.approverId)) store.revokeIneligible(grant);
-      else active.add(grant.id);
+      if (grant.access === "player") {
+        if (await eligible(grant)) active.add(grant.id);
+      } else if (!grant.approverId || !members.includes(grant.approverId)) {
+        store.revokeIneligible(grant);
+        playerLink.close(grant.id, "role-loss");
+      } else active.add(grant.id);
     }
     for (const grantId of open.keys()) {
       if (!active.has(grantId)) closeStreams(grantId);
@@ -246,7 +322,9 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
   const timer = setInterval(() => {
     if (poll) return;
     poll = pollFoundry().catch(error => {
-      if (open.size) console.error("Managed authority check failed during a connection", error instanceof WorldError ? error.code : error instanceof Error ? error.name : "Unknown");
+      const reason = error instanceof WorldError ? `${error.code}: ${error.message}`
+        : error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      console.error(`Managed access polling failed (${reason}).`);
       for (const id of open.keys()) closeStreams(id, true);
     }).finally(() => { poll = undefined; });
   }, 750);

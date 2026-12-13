@@ -1,0 +1,61 @@
+export const PLAYER_LINK_KEY = "foundry-mcp.player-link-token";
+
+// A page owns at most one link, including while a long poll is outstanding.
+let current;
+
+export function createPlayerLink({ baseUrl, token, fetch, execute, storage, signal, sleep, random = Math.random }) {
+  if (current) return current;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
+  const delay = sleep ?? (ms => new Promise(resolve => {
+    if (controller.signal.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() { clearTimeout(timer); controller.signal.removeEventListener("abort", done); resolve(); }
+    controller.signal.addEventListener("abort", done, { once: true });
+  }));
+  const origin = new URL(baseUrl).origin;
+  storage.setItem(PLAYER_LINK_KEY, token);
+  const options = { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal };
+  const link = { stop: abort, done: null };
+  current = link;
+  link.done = (async () => {
+    let backoff = 1000;
+    try {
+      while (!controller.signal.aborted) {
+        try {
+          const response = await fetch(`${origin}/player-link/next`, options);
+          if (response.status === 401) { storage.removeItem(PLAYER_LINK_KEY); break; }
+          if (response.status === 204) { backoff = 1000; continue; }
+          if (!response.ok) throw new Error("Player link poll failed.");
+          const { id, method, args } = await response.json();
+          let payload;
+          try {
+            const result = await execute(method, args);
+            payload = result?.error ? { id, error: result.error } :
+              { id, result: result && Object.hasOwn(result, "value") ? result.value : result };
+          } catch (error) {
+            payload = { id, error: { code: typeof error?.code === "string" ? error.code : "FOUNDRY_ERROR",
+              message: typeof error?.message === "string" ? error.message : "Foundry could not complete this operation." } };
+          }
+          const posted = await fetch(`${origin}/player-link/result`, {
+            ...options, method: "POST", headers: { ...options.headers, "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          if (posted.status === 401) { storage.removeItem(PLAYER_LINK_KEY); break; }
+          if (!posted.ok) throw new Error("Player link result failed.");
+          backoff = 1000;
+        } catch {
+          if (controller.signal.aborted) break;
+          await delay(Math.min(30000, Math.round(backoff * (0.75 + random() * 0.5))));
+          backoff = Math.min(30000, backoff * 2);
+        }
+      }
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      if (current === link) current = undefined;
+    }
+  })();
+  return link;
+}

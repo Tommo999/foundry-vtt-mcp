@@ -37,11 +37,21 @@ A pending request expires after ten minutes. An approved grant lasts 30 days. Ac
 
 Managed full GM access includes world status, searches and record reads, supported record mutations and batches, deletion previews, journal page ordering, and spell operations supported by the game system. The asset configuration adds image viewing, browsing, search, uploads, and moves under the world-specific asset folder.
 
+Player-delegated coverage is restricted to supported operations permitted to that player; macros, assets and GM-only operations are unavailable.
+
 The managed listener excludes `run_macro` because the existing tool executes JavaScript in a GM browser. It also blocks direct creation and mutation of world script macros. World setup, account administration, package installation, unrestricted filesystem access, and other actions available through the native GM interface are outside the toolset. Legacy script macro approvals continue to work through the legacy listener.
+
+## Player delegation
+
+Request the `mcp:player` scope from the managed OAuth client. The player signs into their own Foundry session, opens **MCP Access**, matches the pairing code and approves the request there. A GM must first set **Managed MCP endpoint** in the module settings to the public managed MCP URL, and configure `MCP_MANAGED_PLAYER_ORIGINS` as an allowlist of the Foundry browser origins permitted to access the player-link routes.
+
+Requests execute in that player's browser session, so Foundry's own document permissions apply. Keep the Foundry tab open; closing it disconnects the player link. The session token is kept only in that tab's session storage, and the link resumes when that session reloads. Players can deny pending requests or revoke their own active grants in **MCP Access**. Revocation or expiry ends the link and blocks subsequent calls; it does not undo completed changes.
+
+Player delegation does not permit macros, assets, or GM-only operations. The managed server still enforces its own access restrictions in addition to Foundry's permissions.
 
 ## Reverse proxy and maintenance
 
-- Forward `/mcp`, `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`, `/jwks`, `/authorize` and its continuations, and `/token` to the managed listener. Forward `/register` only with Dynamic Client Registration enabled. Forward `/asset-upload` and its subroutes only when uploads are configured.
+- Forward `/mcp`, `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`, `/jwks`, `/authorize` and its continuations, and `/token` to the managed listener. For player delegation also forward `/player-link/next` and `/player-link/result`, allow long polls of at least 25 seconds, and configure `MCP_MANAGED_PLAYER_ORIGINS` with the allowed Foundry origins. Forward `/register` only with Dynamic Client Registration enabled. Forward `/asset-upload` and its subroutes only when uploads are configured.
 - Use the canonical HTTPS hostname as the upstream Host. Preserve authorization headers, streaming responses, and cookies. Use the listener on loopback or configure direct upstream TLS. Keep legacy ports and administration off the public proxy. Approval traffic stays inside the Foundry world via its authenticated User query.
 - Avoid recording Authorization headers, cookies, OAuth query strings, or upload tickets in access logs. Keep the state directory private. The grant database stores redacted access events. Request receipts are separate operational state and may include world data needed for recovery.
 - Set `MCP_MANAGED_ENABLED` to `0` and restart the service to close the listener. Revoke grants first if they should stay revoked when managed mode is enabled again. Back up the managed state separately before upgrading. Existing legacy tokens are never converted to managed grants.

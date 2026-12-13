@@ -12,11 +12,19 @@ type State = "pending" | "active" | "denied" | "expired" | "revoked";
 export type Grant = {
   id: string; transaction: string; worldId: string; clientId: string; clientLabel: string;
   pairing: string; approverId: string | null; executorId: string; state: State;
-  access: "full-gm"; createdAt: number; expiresAt: number;
+  access: "full-gm" | "player"; playerId?: string; linkHash?: string; createdAt: number; expiresAt: number;
   approvedAt: number | null; lastUsedAt: number | null; endedAt: number | null;
 };
 
-type NewGrant = Pick<Grant, "transaction" | "worldId" | "clientId" | "clientLabel" | "executorId">;
+type NewGrant = Pick<Grant, "transaction" | "worldId" | "clientId" | "clientLabel" | "executorId"> & { access?: Grant["access"] };
+
+export function approvalAllowed(grant: Grant, approver: { id: string; fullGm: boolean; exists: boolean }) {
+  return approver.exists && (grant.access === "player" ? !approver.fullGm : approver.fullGm);
+}
+
+export function bindPlayer(grant: Grant, approverId: string): Grant {
+  return { ...grant, playerId: approverId };
+}
 
 export class ManagedStore {
   #db: DatabaseSync;
@@ -70,12 +78,26 @@ export class ManagedStore {
   }
 
   #get(where: "id" | "transactionId", value: string) {
+    if (!value) return undefined;
     const row = this.#db.prepare(`SELECT document FROM managed_grants WHERE ${where} = ?`).get(value);
     return row ? this.#expire(JSON.parse(row.document as string) as Grant) : undefined;
   }
 
   get(id: string) { return this.#get("id", id); }
   transaction(id: string) { return this.#get("transactionId", id); }
+
+  setLink(id: string, hash: string) {
+    const grant = this.get(id);
+    if (!grant) return false;
+    grant.linkHash = hash;
+    this.#db.prepare("UPDATE managed_grants SET document = ? WHERE id = ?").run(JSON.stringify(grant), id);
+    return true;
+  }
+
+  byLink(hash: string) {
+    const row = this.#db.prepare("SELECT document FROM managed_grants WHERE json_extract(document, '$.linkHash') = ?").get(hash);
+    return row ? this.#expire(JSON.parse(row.document as string) as Grant) : undefined;
+  }
 
   list() {
     return this.#db.prepare("SELECT document FROM managed_grants ORDER BY rowid DESC")
@@ -98,7 +120,7 @@ export class ManagedStore {
     const createdAt = Date.now();
     const grant: Grant = {
       ...input, id: identifier(), pairing: randomBytes(4).toString("hex").toUpperCase(),
-      approverId: null, state: "pending", access: "full-gm", createdAt, expiresAt: createdAt + 10 * 60 * 1000,
+      approverId: null, state: "pending", access: input.access ?? "full-gm", createdAt, expiresAt: createdAt + 10 * 60 * 1000,
       approvedAt: null, lastUsedAt: null, endedAt: null
     };
     this.#db.prepare("INSERT INTO managed_grants VALUES (?, ?, ?)").run(grant.id, grant.transaction, JSON.stringify(grant));
@@ -111,6 +133,7 @@ export class ManagedStore {
     const at = Date.now();
     if (action === "approve") {
       Object.assign(grant, { state: "active", approverId: actorId, approvedAt: at, expiresAt: at + 30 * day });
+      if (grant.access === "player") Object.assign(grant, bindPlayer(grant, actorId));
     } else {
       Object.assign(grant, { state: action === "deny" ? "denied" : "revoked", endedAt: at });
     }
@@ -127,6 +150,7 @@ export class ManagedStore {
   }
 
   #expire(grant: Grant) {
+    grant.access ??= "full-gm";
     if ((grant.state === "pending" || grant.state === "active") && grant.expiresAt <= Date.now()) {
       grant.state = "expired";
       grant.endedAt = grant.expiresAt;
