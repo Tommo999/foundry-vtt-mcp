@@ -43,7 +43,7 @@ The managed listener excludes `run_macro` because the existing tool executes Jav
 
 ## Player delegation
 
-Request the `mcp:player` scope from the managed OAuth client. The player signs into their own Foundry session, opens **MCP Access**, matches the pairing code and approves the request there. A GM must first set **Managed MCP endpoint** in the module settings to the public managed MCP URL, and configure `MCP_MANAGED_PLAYER_ORIGINS` as an allowlist of the Foundry browser origins permitted to access the player-link routes.
+Request the `mcp:player` scope from the managed OAuth client. A dynamically registered client must include that scope in its registration, or the authorization server rejects the request with `invalid_scope`. The player signs into their own Foundry session, opens **MCP Access**, matches the pairing code and approves the request there. A GM must first set **Managed MCP endpoint** in the module settings to the public managed MCP URL, and configure `MCP_MANAGED_PLAYER_ORIGINS` as an allowlist of the Foundry browser origins permitted to access the player-link routes.
 
 Requests execute in that player's browser session, so Foundry's own document permissions apply. Keep the Foundry tab open; closing it disconnects the player link. The session token is kept only in that tab's session storage, and the link resumes when that session reloads. Players can deny pending requests or revoke their own active grants in **MCP Access**. Revocation or expiry ends the link and blocks subsequent calls; it does not undo completed changes.
 
