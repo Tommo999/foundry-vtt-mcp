@@ -63,8 +63,8 @@ export async function playerLinkRoute(request: IncomingMessage, response: Server
   if (path !== "/player-link/next" && path !== "/player-link/result") return false;
   response.setHeader("Cache-Control", "no-store");
   const origin = request.headers.origin;
-  if (!origin || !origins.has(origin)) { response.writeHead(403).end(); return true; }
-  response.setHeader("Access-Control-Allow-Origin", origin);
+  if (origin && !origins.has(origin)) { response.writeHead(403).end(); return true; }
+  if (origin) response.setHeader("Access-Control-Allow-Origin", origin);
   response.setHeader("Vary", "Origin");
   response.setHeader("Access-Control-Allow-Headers", "authorization, content-type");
   response.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -82,9 +82,9 @@ export async function playerLinkRoute(request: IncomingMessage, response: Server
     job = await link.next(grant, waitMs, controller.signal);
     if (response.destroyed || controller.signal.aborted) { if (job) link.requeue(grant, job); }
     else {
-      response.once("finish", () => { delivered = true; response.removeListener("close", onClose); });
+      response.once("finish", () => { delivered = true; job = null; response.removeListener("close", onClose); });
       try { if (job) json(200, job); else response.writeHead(204).end(); }
-      catch { if (job) link.requeue(grant, job); }
+      catch { response.removeListener("close", onClose); if (job) { link.requeue(grant, job); job = null; } }
     }
   } else if (path === "/player-link/result" && request.method === "POST") {
     try {

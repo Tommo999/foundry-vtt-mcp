@@ -109,7 +109,7 @@ export class PlayerLink {
   close(grantId: string, reason = "Player link closed.") {
     this.#closed.add(grantId);
     this.#queues.delete(grantId);
-    for (const poll of this.#polls.get(grantId) ?? []) { clearTimeout(poll.timer); poll.resolve(null); }
+    for (const poll of [...(this.#polls.get(grantId) ?? [])]) { clearTimeout(poll.timer); poll.resolve(null); }
     this.#polls.delete(grantId);
     for (const [id, pending] of this.#pending) {
       if (pending.grantId !== grantId) continue;

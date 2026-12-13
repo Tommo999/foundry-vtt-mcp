@@ -164,7 +164,7 @@ export function registerManagedAccess() {
         try {
           if (action !== "list") {
             const grant = visibleGrants.find(item => item.id === id);
-            if (!grant || (grant.playerId && grant.playerId !== game.user.id) || (!gm && grant.access !== "player")) {
+            if (!grant || (!gm && ((grant.playerId && grant.playerId !== game.user.id) || grant.access !== "player"))) {
               throw new Error("This connection cannot be managed by your account.");
             }
             if (grant.access === "player" && action === "approve") playerEndpoint();

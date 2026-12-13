@@ -88,6 +88,16 @@ test("closeAll resolves parked polls and rejects pending calls", async () => {
   } finally { s.cleanup(); }
 });
 
+test("close resolves two parked polls for one grant", async () => {
+  const s = setup();
+  try {
+    const grant = s.grant();
+    const polls = [s.link.next(grant), s.link.next(grant)];
+    s.link.close(grant.id);
+    assert.deepEqual(await Promise.all(polls), [null, null]);
+  } finally { s.cleanup(); }
+});
+
 test("two concurrent polls receive distinct jobs in order", async () => {
   const s = setup();
   try {

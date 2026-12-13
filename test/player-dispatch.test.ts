@@ -68,6 +68,8 @@ test("player link HTTP origin, authentication, polling and results", async () =>
     assert.equal(preflight.status, 204); assert.equal(preflight.headers.get("access-control-allow-origin"), headers.Origin);
     assert.equal((await fetch(base + "next", { headers: { ...headers, Origin: "https://evil.example" } })).status, 403);
     assert.equal((await fetch(base + "next", { headers: { ...headers, Authorization: "Bearer bad" } })).status, 401);
+    assert.equal((await fetch(base + "next")).status, 401);
+    assert.equal((await fetch(base + "next", { headers: { Authorization: "Bearer good" } })).status, 204);
     assert.equal((await fetch(base + "next", { headers })).status, 204);
     job = { id: "job", method: "read", args: {}, playerId: "alice" };
     assert.deepEqual(await (await fetch(base + "next", { headers })).json(), job);
@@ -75,6 +77,22 @@ test("player link HTTP origin, authentication, polling and results", async () =>
     assert.deepEqual(received, { id: "job", result: 42 });
     assert.equal((await fetch(base + "result", { method: "POST", headers, body: "{" })).status, 400);
   } finally { server.close(); await once(server, "close"); }
+});
+
+test("write exception followed by close requeues only once", async () => {
+  const g = grant("a", "player", "alice");
+  const job = { id: "job", method: "read", args: {}, playerId: "alice" };
+  let requeues = 0;
+  const link = { authenticate: () => g, next: async () => job, result: () => true, requeue: () => { requeues++; } };
+  const response = Object.assign(new EventEmitter(), {
+    setHeader() {}, destroyed: false,
+    writeHead() { return this; },
+    end() { throw new Error("write failed"); }
+  }) as unknown as ServerResponse;
+  const request = { url: "/player-link/next", method: "GET", headers: { authorization: "Bearer token" } } as IncomingMessage;
+  await playerLinkRoute(request, response, link, new Set());
+  response.emit("close");
+  assert.equal(requeues, 1);
 });
 
 test("completion precedes and does not await provisioning", async () => {
