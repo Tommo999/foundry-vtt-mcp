@@ -5,4 +5,5 @@ node_modules/
 *.zip
 coverage/
 .state/
+opencode.json
 .codex-attachments/
