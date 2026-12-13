@@ -50,11 +50,41 @@ test("one job round trip and exactly-once result", async () => {
     const call = s.link.call(grant, "test", { value: 1 });
     const job = (await poll)!;
     assert.equal(job.method, "test");
+    assert.equal(job.playerId, grant.playerId);
     assert.deepEqual(job.args, { value: 1 });
     assert.equal(s.link.result(grant, "unknown", { result: 0 }), false);
     assert.equal(s.link.result(grant, job.id, { result: 42 }), true);
     assert.equal(s.link.result(grant, job.id, { result: 43 }), false);
     assert.equal(await call, 42);
+  } finally { s.cleanup(); }
+});
+
+test("aborted parked poll and undelivered job preserve work", async () => {
+  const s = setup();
+  try {
+    const grant = s.grant(), controller = new AbortController();
+    const parked = s.link.next(grant, 25000, controller.signal);
+    controller.abort();
+    assert.equal(await parked, null);
+    const call = s.link.call(grant, "read", {});
+    const job = (await s.link.next(grant))!;
+    s.link.requeue(grant, job);
+    assert.deepEqual(await s.link.next(grant), job);
+    s.link.result(grant, job.id, { result: "ok" });
+    assert.equal(await call, "ok");
+  } finally { s.cleanup(); }
+});
+
+test("closeAll resolves parked polls and rejects pending calls", async () => {
+  const s = setup();
+  try {
+    const a = s.grant(), b = s.grant();
+    const poll = s.link.next(a);
+    const call = s.link.call(b, "read", {});
+    const rejected = assert.rejects(call, { code: "WORLD_UNAVAILABLE" });
+    s.link.closeAll();
+    assert.equal(await poll, null);
+    await rejected;
   } finally { s.cleanup(); }
 });
 

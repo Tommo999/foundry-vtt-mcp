@@ -104,7 +104,7 @@ function startPlayerLink(token) {
   const baseUrl = playerEndpoint();
   sessionStorage.setItem(`${PLAYER_LINK_KEY}.user`, game.user.id);
   return createPlayerLink({ baseUrl, token, fetch: globalThis.fetch.bind(globalThis),
-    execute: (method, args) => globalThis.FoundryMcp.call(method, args), storage: sessionStorage });
+    execute: (method, args) => globalThis.FoundryMcp.call(method, args), storage: sessionStorage, userId: () => game.user.id });
 }
 
 function element(tag, text) {
@@ -189,7 +189,9 @@ export function registerManagedAccess() {
             item.append(element("p", `${grant.access === "player" ? "Player" : "GM"} account: ${approver}. Expires ${new Date(grant.expiresAt).toLocaleString()}.`));
             if (grant.approvedAt) item.append(element("p", `Approved ${new Date(grant.approvedAt).toLocaleString()}.`));
             if (grant.lastUsedAt) item.append(element("p", `Last used ${new Date(grant.lastUsedAt).toLocaleString()}.`));
-            const choices = grant.state === "pending" ? [["approve", gm ? "Approve as this GM" : "Approve as this player"], ["deny", "Deny"]] :
+            if (grant.state === "pending" && gm && grant.access === "player") item.append(element("p", "The player must approve this request in their own session."));
+            const choices = grant.state === "pending" ? (gm && grant.access === "player" ? [["deny", "Deny"]] :
+              [["approve", gm ? "Approve as this GM" : "Approve as this player"], ...(gm || grant.playerId === game.user.id ? [["deny", "Deny"]] : [])]) :
               grant.state === "active" ? [["revoke", "Revoke"]] : [];
             for (const [operation, label] of choices) {
               const button = element("button", label);

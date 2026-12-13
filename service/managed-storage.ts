@@ -18,8 +18,12 @@ export type Grant = {
 
 type NewGrant = Pick<Grant, "transaction" | "worldId" | "clientId" | "clientLabel" | "executorId"> & { access?: Grant["access"] };
 
-export function approvalAllowed(grant: Grant, approver: { id: string; fullGm: boolean; exists: boolean }) {
-  return approver.exists && (grant.access === "player" ? !approver.fullGm : approver.fullGm);
+export function playerRoleEligible(exists: boolean, role: number | null) {
+  return exists && (role === 1 || role === 2);
+}
+
+export function approvalAllowed(grant: Grant, approver: { id: string; fullGm: boolean; exists: boolean; role: number | null }) {
+  return approver.exists && (grant.access === "player" ? playerRoleEligible(approver.exists, approver.role) : approver.fullGm);
 }
 
 export function bindPlayer(grant: Grant, approverId: string): Grant {

@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import { createServer } from "node:http";
-import { once } from "node:events";
-import { playerRoute, playerLinkRoute, playerIdentities, playerProvisionArgs, visibleGrants, decisionAllowed } from "../service/managed.ts";
+import { EventEmitter, once } from "node:events";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { playerRoute, playerLinkRoute, playerIdentities, playerProvisionArgs, visibleGrants, decisionAllowed, playerOrigins, completeBeforeProvision } from "../service/managed.ts";
 import { profileToolAllowed } from "../service/tools.ts";
 import { Store } from "../service/storage.ts";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -19,8 +20,9 @@ const grant = (id: string, access: Grant["access"], playerId?: string, state: Gr
 
 test("player dispatch and tool profile fail closed for privileged methods", () => {
   for (const method of ["run_macro", "macroPlan", "macroRun", "macroReceipt", "browseAssets", "searchAssets", "viewAsset", "assetAuthority", "assetReferences", "auditList"]) assert.equal(playerRoute(method), "deny");
-  for (const method of ["provision", "auditPublish", "auditGm"]) assert.equal(playerRoute(method), "executor");
-  for (const method of ["status", "search", "read", "plan", "commit", "receipt", "recover", "unknown"]) assert.equal(playerRoute(method), "player");
+  assert.equal(playerRoute("provision"), "executor");
+  for (const method of ["auditPublish", "auditGm", "unknown"]) assert.equal(playerRoute(method), "deny");
+  for (const method of ["status", "search", "read", "plan", "commit", "receipt", "recover"]) assert.equal(playerRoute(method), "player");
   assert.equal(profileToolAllowed("run_macro", { player: true }), false);
   assert.equal(profileToolAllowed("view_asset", { player: true }), false);
   assert.equal(profileToolAllowed("read_record", { player: true }), true);
@@ -30,7 +32,8 @@ test("player grant visibility, decisions and provision identities", () => {
   const grants = [grant("a", "player", "alice"), grant("b", "player", "bob"), grant("p", "player", undefined, "pending"), grant("g", "full-gm")];
   assert.deepEqual(visibleGrants(grants, { id: "alice", fullGm: false }).map(g => g.id), ["a", "p"]);
   assert.equal(visibleGrants(grants, { id: "gm", fullGm: true }).length, 4);
-  for (const action of ["approve", "deny"] as const) assert.equal(decisionAllowed(grants[1], action, { id: "alice", fullGm: false, exists: true }), false);
+  for (const action of ["approve", "deny"] as const) assert.equal(decisionAllowed(grants[1], action, { id: "alice", fullGm: false, exists: true, role: 1 }), false);
+  assert.equal(decisionAllowed(grants[2], "deny", { id: "alice", fullGm: false, exists: true, role: 1 }), false);
   assert.deepEqual(playerIdentities("world", { worldId: "world", userId: "gm" }, grants), ["gm", "alice", "bob"]);
   assert.deepEqual(playerProvisionArgs({}, { worldId: "world", userId: "gm" }, grants), { userIds: ["gm", "alice", "bob"] });
 });
@@ -47,13 +50,14 @@ test("request ledger isolates player identities", () => {
 
 test("player link HTTP origin, authentication, polling and results", async () => {
   const g = grant("a", "player", "alice");
-  let job: { id: string; method: string; args: unknown } | null = null;
+  let job: { id: string; method: string; args: unknown; playerId: string } | null = null;
   let received: unknown;
   const link = {
     authenticate: (token: string) => token === "good" ? g : undefined,
     next: async () => job,
-    result: (_g: Grant, id: string, body: unknown) => { received = body; return id === "job"; }
-  } as Pick<PlayerLink, "authenticate" | "next" | "result">;
+    result: (_g: Grant, id: string, body: unknown) => { received = body; return id === "job"; },
+    requeue: () => {}
+  } as Pick<PlayerLink, "authenticate" | "next" | "result" | "requeue">;
   const server = createServer((req, res) => { void playerLinkRoute(req, res, link, new Set(["https://foundry.example"]), 1); });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   const address = server.address(); if (!address || typeof address === "string") throw Error("address");
@@ -65,10 +69,42 @@ test("player link HTTP origin, authentication, polling and results", async () =>
     assert.equal((await fetch(base + "next", { headers: { ...headers, Origin: "https://evil.example" } })).status, 403);
     assert.equal((await fetch(base + "next", { headers: { ...headers, Authorization: "Bearer bad" } })).status, 401);
     assert.equal((await fetch(base + "next", { headers })).status, 204);
-    job = { id: "job", method: "read", args: {} };
+    job = { id: "job", method: "read", args: {}, playerId: "alice" };
     assert.deepEqual(await (await fetch(base + "next", { headers })).json(), job);
     assert.equal((await fetch(base + "result", { method: "POST", headers, body: JSON.stringify({ id: "job", result: 42 }) })).status, 200);
     assert.deepEqual(received, { id: "job", result: 42 });
     assert.equal((await fetch(base + "result", { method: "POST", headers, body: "{" })).status, 400);
   } finally { server.close(); await once(server, "close"); }
+});
+
+test("completion precedes and does not await provisioning", async () => {
+  const steps: string[] = [];
+  await completeBeforeProvision(async () => { steps.push("complete"); }, async () => { steps.push("provision"); await new Promise(() => {}); });
+  assert.deepEqual(steps, ["complete", "provision"]);
+});
+
+test("player origins normalize and validate", () => {
+  assert.deepEqual([...playerOrigins(" HTTPS://EXAMPLE.COM:443/, http://LOCALHOST:3000/ ,")], ["https://example.com", "http://localhost:3000"]);
+  assert.equal(playerOrigins("").has("https://example.com"), false);
+  assert.throws(() => playerOrigins("https://example.com/path"));
+});
+
+test("response close aborts parked poll and requeues a raced delivery", async () => {
+  const g = grant("a", "player", "alice");
+  const job = { id: "job", method: "read", args: {}, playerId: "alice" };
+  let signal: AbortSignal | undefined, resolve!: (value: typeof job | null) => void, requeued = false;
+  const link = {
+    authenticate: () => g,
+    next: (_grant: Grant, _wait: number, s?: AbortSignal) => { signal = s; return new Promise<typeof job | null>(r => { resolve = r; }); },
+    result: () => true,
+    requeue: (_grant: Grant, value: typeof job) => { assert.deepEqual(value, job); requeued = true; }
+  };
+  const response = Object.assign(new EventEmitter(), { setHeader() {}, destroyed: false }) as unknown as ServerResponse;
+  const request = { url: "/player-link/next", method: "GET", headers: { origin: "https://foundry.example", authorization: "Bearer token" } } as IncomingMessage;
+  const route = playerLinkRoute(request, response, link, new Set(["https://foundry.example"]));
+  response.emit("close");
+  assert.equal(signal?.aborted, true);
+  resolve(job);
+  await route;
+  assert.equal(requeued, true);
 });

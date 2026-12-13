@@ -70,3 +70,32 @@ test("starting twice shares the parked poll and never logs the token", async () 
     assert.equal(JSON.stringify(messages).includes("secret-token"), false);
   } finally { console.log = original; }
 });
+
+test("different token replaces and aborts the old link", async () => {
+  const store = storage(), signals = [];
+  const fetch = (_url, init) => new Promise(resolve => { signals.push(init.signal); init.signal.addEventListener("abort", () => resolve(response(401))); });
+  const first = run({ fetch, storage: store });
+  const second = run({ fetch, storage: store, token: "another" });
+  assert.notEqual(first, second);
+  assert.equal(signals[0].aborted, true);
+  assert.equal(store.getItem(PLAYER_LINK_KEY), "another");
+  second.stop(); await Promise.all([first.done, second.done]);
+});
+
+test("wrong player posts forbidden and stops", async () => {
+  const store = storage(), calls = [];
+  const link = run({ storage: store, userId: "alice", execute: async () => assert.fail("must not execute"),
+    fetch: async (url, init) => { calls.push([url, init]); return calls.length === 1 ? response(200, { id: "x", playerId: "bob" }) : response(200); } });
+  await link.done;
+  assert.equal(JSON.parse(calls[1][1].body).error.code, "FORBIDDEN");
+  assert.equal(store.getItem(PLAYER_LINK_KEY), null);
+});
+
+test("undefined execution result is posted as null", async () => {
+  const calls = [];
+  const link = run({ execute: async () => undefined, fetch: async (url, init) => {
+    calls.push([url, init]); return calls.length === 1 ? response(200, { id: "x" }) : response(calls.length === 2 ? 200 : 401);
+  } });
+  await link.done;
+  assert.deepEqual(JSON.parse(calls[1][1].body), { id: "x", result: null });
+});

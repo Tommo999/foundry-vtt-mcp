@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { accessForScopes, managedOAuth } from "../service/managed-oauth.ts";
 import { approvalAllowed, bindPlayer, ManagedStore } from "../service/managed-storage.ts";
 import { PlayerLink } from "../service/player-link.ts";
+import { revokeIneligiblePlayer } from "../service/managed.ts";
 
 test("player scopes and approval rules", async () => {
   assert.equal(accessForScopes(["mcp"]), "full-gm");
@@ -24,7 +25,8 @@ test("player scopes and approval rules", async () => {
     for (const [grant, fullGm, exists, expected] of [
       [gm, true, true, true], [gm, false, true, false], [player, true, true, false],
       [player, false, true, true], [gm, true, false, false], [player, false, false, false]
-    ] as const) assert.equal(approvalAllowed(grant, { id: "user", fullGm, exists }), expected);
+    ] as const) assert.equal(approvalAllowed(grant, { id: "user", fullGm, exists, role: fullGm ? 4 : 1 }), expected);
+    assert.equal(approvalAllowed(player, { id: "assistant", fullGm: false, exists: true, role: 3 }), false);
     assert.equal(bindPlayer(player, "user").playerId, "user");
     assert.equal(store.decide(player.id, "approve", "user")?.playerId, "user");
     assert.equal(store.get(player.id)?.playerId, "user");
@@ -40,6 +42,18 @@ test("player scopes and approval rules", async () => {
     store.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("assistant role revokes an active player grant", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "player-role-"));
+  const store = new ManagedStore(directory);
+  try {
+    const pending = store.request({ transaction: "x", worldId: "world", clientId: "client", clientLabel: "Client", executorId: "executor", access: "player" });
+    const grant = store.decide(pending.id, "approve", "alice")!;
+    assert.equal(revokeIneligiblePlayer(store, grant, { exists: true, role: 2 }), false);
+    assert.equal(revokeIneligiblePlayer(store, grant, { exists: true, role: 3 }), true);
+    assert.equal(store.get(grant.id)?.state, "revoked");
+  } finally { store.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
 test("OAuth player and GM tokens remain isolated by grant scope", { timeout: 20000 }, async () => {

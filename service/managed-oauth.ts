@@ -71,7 +71,7 @@ export function managedOAuth({ endpoint, worldId, executorId, store, eligible, m
       }
     },
     scopes: [scope, playerScope, "openid", "offline_access"],
-    clientDefaults: { scope: `${scope} ${playerScope} openid offline_access` },
+    clientDefaults: { scope: `${scope} openid offline_access` },
     responseTypes: ["code"],
     pkce: { required: () => true },
     ttl: { AccessToken: 300, AuthorizationCode: 60, Interaction: 600, Session: 600, Grant: 30 * 86400, RefreshToken: 30 * 86400 },

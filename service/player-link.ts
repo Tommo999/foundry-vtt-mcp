@@ -2,9 +2,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { WorldError } from "./foundry.ts";
 import type { Grant, ManagedStore } from "./managed-storage.ts";
 
-type Job = { id: string; method: string; args: unknown };
+type Job = { id: string; method: string; args: unknown; playerId: string };
 type Pending = { grantId: string; resolve: (value: unknown) => void; reject: (error: WorldError) => void; timer: ReturnType<typeof setTimeout>; monitor: ReturnType<typeof setInterval> };
-type Poll = { resolve: (job: Job | null) => void; timer: ReturnType<typeof setTimeout> };
+type Poll = { resolve: (job: Job | null) => void; timer: ReturnType<typeof setTimeout>; cleanup: () => void };
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 
 export class PlayerLink {
@@ -13,6 +13,7 @@ export class PlayerLink {
   #polls = new Map<string, Poll[]>();
   #pending = new Map<string, Pending>();
   #closed = new Set<string>();
+  #shutdown = false;
 
   constructor(store: ManagedStore) { this.#store = store; }
 
@@ -27,21 +28,39 @@ export class PlayerLink {
     return grant?.state === "active" && grant.access === "player" && grant.playerId ? grant : undefined;
   }
 
-  next(grant: Grant, waitMs = 25000): Promise<Job | null> {
+  next(grant: Grant, waitMs = 25000, signal?: AbortSignal): Promise<Job | null> {
+    if (this.#shutdown || signal?.aborted) return Promise.resolve(null);
     if (this.#closed.has(grant.id) || this.#store.get(grant.id)?.state !== "active") return Promise.resolve(null);
     const queue = this.#queues.get(grant.id);
     const job = queue?.shift();
     if (job) return Promise.resolve(job);
     return new Promise(resolve => {
       const polls = this.#polls.get(grant.id) ?? [];
-      const poll: Poll = { resolve, timer: setTimeout(() => {
+      const finish = (job: Job | null) => {
         const index = polls.indexOf(poll);
         if (index !== -1) polls.splice(index, 1);
-        resolve(null);
-      }, waitMs) };
+        clearTimeout(poll.timer);
+        signal?.removeEventListener("abort", abort);
+        resolve(job);
+      };
+      const abort = () => finish(null);
+      const poll: Poll = { resolve: finish, cleanup: () => signal?.removeEventListener("abort", abort), timer: setTimeout(() => finish(null), waitMs) };
       polls.push(poll);
       this.#polls.set(grant.id, polls);
+      signal?.addEventListener("abort", abort, { once: true });
     });
+  }
+
+  requeue(grant: Grant, job: Job) {
+    if (!this.#pending.has(job.id) || this.#closed.has(grant.id)) return;
+    const poll = this.#polls.get(grant.id)?.shift();
+    if (poll) poll.resolve(job);
+    else this.#queues.set(grant.id, [job, ...(this.#queues.get(grant.id) ?? [])]);
+  }
+
+  closeAll() {
+    this.#shutdown = true;
+    for (const id of new Set([...this.#polls.keys(), ...this.#queues.keys(), ...[...this.#pending.values()].map(p => p.grantId)])) this.close(id);
   }
 
   result(grant: Grant, id: string, payload: { result?: unknown; error?: { code: string; message: string } }) {
@@ -60,10 +79,10 @@ export class PlayerLink {
   }
 
   call(grant: Grant, method: string, args: unknown, timeoutMs = 30000): Promise<unknown> {
-    if (this.#closed.has(grant.id) || this.#store.get(grant.id)?.state !== "active") {
+    if (this.#shutdown || this.#closed.has(grant.id) || this.#store.get(grant.id)?.state !== "active") {
       return Promise.reject(new WorldError("WORLD_UNAVAILABLE", "Player link is closed or revoked."));
     }
-    const job: Job = { id: randomBytes(24).toString("base64url"), method, args };
+    const job: Job = { id: randomBytes(24).toString("base64url"), method, args, playerId: grant.playerId! };
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(job.id);

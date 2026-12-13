@@ -9,7 +9,7 @@ import { MANAGED, managedPath } from "./asset-files.ts";
 import { Engine } from "./engine.ts";
 import { Foundry, identitySchema, WorldError, type Config, type World } from "./foundry.ts";
 import { managedOAuth } from "./managed-oauth.ts";
-import { approvalAllowed, ManagedStore, type Grant } from "./managed-storage.ts";
+import { approvalAllowed, playerRoleEligible, ManagedStore, type Grant } from "./managed-storage.ts";
 import { PlayerLink } from "./player-link.ts";
 import { stateDirectory, Store, type Identity } from "./storage.ts";
 import { buildTools } from "./tools.ts";
@@ -23,7 +23,7 @@ const forbidden = () => new WorldError("FORBIDDEN", "The managed connection is n
 
 const deniedPlayerMethods = new Set(["run_macro", "macroPlan", "macroRun", "macroReceipt", "browseAssets", "searchAssets", "viewAsset", "assetAuthority", "assetReferences", "auditList"]);
 export function playerRoute(method: string): "deny" | "executor" | "player" {
-  return deniedPlayerMethods.has(method) ? "deny" : ["provision", "auditPublish", "auditGm"].includes(method) ? "executor" : "player";
+  return method === "provision" ? "executor" : !deniedPlayerMethods.has(method) && ["status", "search", "read", "plan", "commit", "receipt", "recover"].includes(method) ? "player" : "deny";
 }
 export function playerIdentities(worldId: string, account: Identity, grants: Grant[]) {
   return worldId === account.worldId ? [...new Set([account.userId, ...grants.filter(g => g.state === "active" && g.worldId === worldId && g.access === "player" && g.playerId).map(g => g.playerId!)])] : [];
@@ -31,16 +31,34 @@ export function playerIdentities(worldId: string, account: Identity, grants: Gra
 export function playerProvisionArgs(args: unknown, account: Identity, grants: Grant[]) {
   return { ...args as object, userIds: playerIdentities(account.worldId, account, grants) };
 }
+export function revokeIneligiblePlayer(store: Pick<ManagedStore, "revokeIneligible">, grant: Grant, state: { exists: boolean; role: number | null }) {
+  if (grant.playerId && playerRoleEligible(state.exists, state.role)) return false;
+  store.revokeIneligible(grant);
+  return true;
+}
 export function visibleGrants(grants: Grant[], approver: { id: string; fullGm: boolean }) {
   return approver.fullGm ? grants : grants.filter(g => g.access === "player" && (g.playerId === approver.id || (!g.playerId && g.state === "pending")));
 }
-export function decisionAllowed(grant: Grant, action: "approve" | "deny" | "revoke", approver: { id: string; fullGm: boolean; exists: boolean }) {
+export function decisionAllowed(grant: Grant, action: "approve" | "deny" | "revoke", approver: { id: string; fullGm: boolean; exists: boolean; role: number | null }) {
   if ((action === "approve" || action === "deny") && grant.playerId && grant.playerId !== approver.id) return false;
   return action === "approve" ? approvalAllowed(grant, approver) :
-    approver.fullGm || (grant.access === "player" && approver.exists && (action === "deny" || grant.playerId === approver.id));
+    approver.fullGm || (grant.access === "player" && playerRoleEligible(approver.exists, approver.role) && grant.playerId === approver.id);
 }
 
-export async function playerLinkRoute(request: IncomingMessage, response: ServerResponse, link: Pick<PlayerLink, "authenticate" | "next" | "result">, origins: Set<string>, waitMs = 25000): Promise<boolean> {
+export function playerOrigins(value: string) {
+  return new Set(value.split(",").map(s => s.trim()).filter(Boolean).map(s => {
+    const url = new URL(s.replace(/\/+$/, ""));
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) throw new Error("Invalid MCP_MANAGED_PLAYER_ORIGINS origin.");
+    return url.origin;
+  }));
+}
+
+export async function completeBeforeProvision(complete: () => Promise<unknown>, provision?: () => Promise<unknown>) {
+  await complete();
+  if (provision) void provision().catch(() => console.error("Player receipt provisioning is pending."));
+}
+
+export async function playerLinkRoute(request: IncomingMessage, response: ServerResponse, link: Pick<PlayerLink, "authenticate" | "next" | "result" | "requeue">, origins: Set<string>, waitMs = 25000): Promise<boolean> {
   const path = new URL(request.url ?? "/", "http://localhost").pathname;
   if (path !== "/player-link/next" && path !== "/player-link/result") return false;
   response.setHeader("Cache-Control", "no-store");
@@ -56,8 +74,18 @@ export async function playerLinkRoute(request: IncomingMessage, response: Server
   if (!grant) { response.setHeader("WWW-Authenticate", "Bearer"); response.writeHead(401).end(); return true; }
   const json = (status: number, value: unknown) => response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(value));
   if (path === "/player-link/next" && request.method === "GET") {
-    const job = await link.next(grant, waitMs);
-    if (job) json(200, job); else response.writeHead(204).end();
+    const controller = new AbortController();
+    let delivered = false;
+    let job: Awaited<ReturnType<PlayerLink["next"]>>;
+    const onClose = () => { controller.abort(); if (job && !delivered) { link.requeue(grant!, job); job = null; } };
+    response.once("close", onClose);
+    job = await link.next(grant, waitMs, controller.signal);
+    if (response.destroyed || controller.signal.aborted) { if (job) link.requeue(grant, job); }
+    else {
+      response.once("finish", () => { delivered = true; response.removeListener("close", onClose); });
+      try { if (job) json(200, job); else response.writeHead(204).end(); }
+      catch { if (job) link.requeue(grant, job); }
+    }
   } else if (path === "/player-link/result" && request.method === "POST") {
     try {
       let body = "";
@@ -100,7 +128,8 @@ function configuration(legacy: Config) {
   const assetStore = env.MCP_MANAGED_ASSET_STORE_ROOT;
   const assetFolder = managedPath(`${MANAGED}/${account.worldId}`);
   const metadataHosts = new Set((env.MCP_MANAGED_CLIENT_METADATA_HOSTS ?? "").split(",").map(host => host.trim().toLowerCase()).filter(Boolean));
-  return { endpoint, address, port, tls, directory, foundryUrl, account, assetStore, assetFolder, metadataHosts,
+  const origins = playerOrigins(env.MCP_MANAGED_PLAYER_ORIGINS ?? "");
+  return { endpoint, address, port, tls, directory, foundryUrl, account, assetStore, assetFolder, metadataHosts, origins,
     allowRegistration: env.MCP_MANAGED_DYNAMIC_REGISTRATION === "1" };
 }
 
@@ -133,9 +162,9 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
   async function eligible(grant: Grant) {
     if (!grant.approverId || grant.state !== "active" || grant.worldId !== account.worldId || grant.executorId !== account.userId) return false;
     const state = await authority(grant.access === "player" ? grant.playerId : grant.approverId);
-    if ((grant.access === "player" && (!grant.playerId || !state.exists || state.fullGm || state.role === null || state.role === 4)) ||
+    if ((grant.access === "player" && revokeIneligiblePlayer(store, grant, state)) ||
         (grant.access !== "player" && !state.fullGm)) {
-      store.revokeIneligible(grant);
+      if (grant.access !== "player") store.revokeIneligible(grant);
       playerLink.close(grant.id, "role-loss");
       closeStreams(grant.id);
       return false;
@@ -231,7 +260,7 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
     if (request.headers.host?.toLowerCase() !== endpoint.host.toLowerCase() || url.origin !== endpoint.origin) {
       return reply(response, 403, "Disallowed host.");
     }
-    if (await playerLinkRoute(request, response, playerLink, new Set((process.env.MCP_MANAGED_PLAYER_ORIGINS ?? "").split(",").map(x => x.trim()).filter(Boolean)))) return;
+    if (await playerLinkRoute(request, response, playerLink, cfg.origins)) return;
     if (await oauth.route(url.pathname, request, response)) return;
     if (request.headers.origin && request.headers.origin !== endpoint.origin) return reply(response, 403, "Disallowed origin.");
     if (cfg.assetStore && isUploadPath(url.pathname)) {
@@ -284,6 +313,7 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
       if (closing) return;
       const { key, action, id, approverId } = request;
       let result: unknown = { error: "The connection is no longer available for this action." };
+      let provision = false;
       const approver = await authority(approverId);
       const grant = action === "list" ? undefined : store.get(id);
       if (action === "list" ? approver.exists : grant && decisionAllowed(grant, action, { ...approver, fullGm: approver.fullGm || approver.role === 4, id: approverId })) {
@@ -294,13 +324,11 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
           if (action === "revoke") { playerLink.close(id, "revoked"); closeStreams(id); }
           result = action === "approve" && grant.access === "player"
             ? { ok: true, linkToken: playerLink.issue(id) } : { ok: true };
-          if (action === "approve" && grant.access === "player") {
-            try { await foundry.call(account, "provision", playerProvisionArgs({}, account, store.active())); }
-            catch { console.error("Player receipt provisioning is pending."); }
-          }
+          provision = action === "approve" && grant.access === "player";
         }
       }
-      await foundry.call(account, "managed:complete", { key, result });
+      await completeBeforeProvision(() => foundry.call(account, "managed:complete", { key, result }),
+        provision ? () => foundry.call(account, "provision", playerProvisionArgs({}, account, store.active())) : undefined);
     }
     const members = await foundry.call<string[] | null>(account, "managed:membership");
     if (!members) throw unavailable();
@@ -341,6 +369,7 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
     closing = true;
     clearInterval(timer);
     clearInterval(recoveryTimer);
+    playerLink.closeAll();
     for (const id of open.keys()) closeStreams(id);
     const stopped = new Promise<void>(resolve => server.close(() => resolve()));
     await Promise.allSettled([stopped, poll, reconcile]);
