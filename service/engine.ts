@@ -130,7 +130,30 @@ export class Engine {
           if (receipt?.seal === step.seal && receipt?.outcome) this.#finishMacro(request, step, receipt.outcome, true);
           continue;
         }
-        const receipt = await this.world.call<string | null>(request, "receipt", { receiptId: step.receiptId });
+        let receipt: string | null;
+        let unavailable = false;
+        try {
+          receipt = await this.world.call<string | null>(request, "receipt", { receiptId: step.receiptId });
+        } catch (error) {
+          if (!(error instanceof WorldError) || error.code !== "AUDIT_UNAVAILABLE") throw error;
+          unavailable = true;
+          receipt = null;
+        }
+        if (receipt == null) {
+          let results: Result[];
+          try {
+            results = await this.world.call<Result[]>(request, "recover", { expectedPlan: step.plan });
+          } catch (error) {
+            if (error instanceof WorldError && (["WORLD_UNAVAILABLE", "SESSION_LOST", "FORBIDDEN"].includes(error.code))) throw error;
+            step.error = { code: "RECEIPT_MISSING", message: "The receipt is missing or unavailable and the current world state could not verify the sealed plan." };
+            this.store.save(request);
+            continue;
+          }
+          this.#finish(request, step, results.map(result => ({
+            ...result, verification: "state", ...(unavailable ? { receiptUnavailable: true } : { receiptMissing: true })
+          })));
+          continue;
+        }
         if (receipt !== step.seal) continue;
         let results: Result[];
         try {
@@ -159,13 +182,19 @@ export class Engine {
           changes.push(result);
         } else if (result.action === "delete" || result.action === "execute") {
           changes.push({ action: result.action, target: { worldId: request.worldId, uuid: result.target.uuid },
-            ...(result.approvalId ? { approvalId: result.approvalId } : {}) });
+            ...(result.approvalId ? { approvalId: result.approvalId } : {}),
+            ...(result.verification ? { verification: result.verification } : {}),
+            ...(result.receiptMissing ? { receiptMissing: true } : {}),
+            ...(result.receiptUnavailable ? { receiptUnavailable: true } : {}) });
         } else {
           try {
             const { uuid, worldId, id, name, documentName, parentUuid, revision } = await this.world.call<Result["target"]>(
               request, "read", { uuid: result.target.uuid }
             );
-            changes.push({ action: result.action, target: { uuid, worldId, id, name, documentName, parentUuid, revision } });
+            changes.push({ action: result.action, target: { uuid, worldId, id, name, documentName, parentUuid, revision },
+              ...(result.verification ? { verification: result.verification } : {}),
+              ...(result.receiptMissing ? { receiptMissing: true } : {}),
+              ...(result.receiptUnavailable ? { receiptUnavailable: true } : {}) });
           } catch { /* A replay must honor current visibility. */ }
         }
       }

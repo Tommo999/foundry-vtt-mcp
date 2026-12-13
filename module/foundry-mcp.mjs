@@ -4,7 +4,7 @@ import { reviewMacros, setMacroApproval, worldMethods } from "./world.mjs";
 const MODULE = "foundry-mcp";
 const methods = new Map(Object.entries(worldMethods));
 
-class ChangeLog extends foundry.applications.api.ApplicationV2 {
+export class ChangeLog extends foundry.applications.api.ApplicationV2 {
   static DEFAULT_OPTIONS = { id: "foundry-mcp-change-log", window: { title: "Change Log" }, position: { width: 730, height: 590 } };
 
   async _renderHTML() {
@@ -25,6 +25,9 @@ class ChangeLog extends foundry.applications.api.ApplicationV2 {
         ...(row.verification === "receipt" ? {
           evidence: row.action === "execute" ? "A receipt confirms macro completion." :
             "A receipt confirms the batch. These are the planned field values. The original saved values could not be read."
+        } : {}),
+        ...(row.verification === "state" ? {
+          evidence: `Confirmed by matching current state because the receipt was ${row.receiptMissing ? "missing" : "unavailable"}.`
         } : {}),
         ...(row.approvalId ? { approvalId: row.approvalId } : {}),
         changes: row.changes, affected: row.affected

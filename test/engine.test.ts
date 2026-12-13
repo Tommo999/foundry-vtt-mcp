@@ -19,7 +19,11 @@ const cleanups: (() => void)[] = [];
 
 class TestWorld implements World {
   commits = 0;
+  recoveries = 0;
+  recoveryPlans: unknown[] = [];
+  recoveryError?: string;
   receipt?: string;
+  receiptUnavailable = false;
   loseResponse = false;
   forbid = false;
   publish = true;
@@ -66,8 +70,13 @@ class TestWorld implements World {
         if (this.loseResponse) throw new WorldError("SESSION_LOST", "Disconnected after saving.");
         output = [result];
         break;
-      case "receipt": output = this.receipt; break;
+      case "receipt":
+        if (this.receiptUnavailable) throw new WorldError("AUDIT_UNAVAILABLE", "Receipt journal missing.");
+        output = this.receipt ?? null; break;
       case "recover":
+        this.recoveries++;
+        this.recoveryPlans.push(args.expectedPlan);
+        if (this.recoveryError) throw new WorldError(this.recoveryError, "Recovery unavailable.");
         if (this.changedAfterCommit) throw new WorldError("UNKNOWN", "The record was edited after the original commit.");
         output = [result]; break;
       case "read":
@@ -178,6 +187,106 @@ test("after a lost response the same receipt reconciles the saved change after r
   assert.equal(again.steps[0].state, "confirmed");
   assert.equal(state.world.commits, 1);
   assert.equal(state.world.rows.length, 1);
+});
+
+test("a missing receipt confirms matching state once and replay remains idempotent", async () => {
+  for (const unavailable of [false, true]) {
+    const state = fixture();
+    state.world.loseResponse = true;
+    await state.engine().mutate(key, "missing-receipt", [mutation]);
+    state.world.receipt = undefined;
+    state.world.receiptUnavailable = unavailable;
+    state.reopen();
+    const runner = state.engine();
+    const status = await runner.requestStatus(key, "missing-receipt");
+    assert.equal(status.steps[0].state, "confirmed");
+    assert.equal(status.steps[0].changes[0].verification, "state");
+    assert.equal(status.steps[0].changes[0].receiptMissing, unavailable ? undefined : true);
+    assert.equal(status.steps[0].changes[0].receiptUnavailable, unavailable ? true : undefined);
+    assert.equal((await runner.mutate(key, "missing-receipt", [mutation])).steps[0].state, "confirmed");
+    assert.equal(state.world.commits, 1);
+    assert.equal(state.world.recoveries, 1);
+    assert.equal(state.world.rows.length, 1);
+    assert.equal((state.world.rows[0] as any).verification, "state");
+    assert.equal((state.world.rows[0] as any).receiptMissing, unavailable ? undefined : true);
+    assert.equal((state.world.rows[0] as any).receiptUnavailable, unavailable ? true : undefined);
+    assert.equal(state.store.get(key, "missing-receipt")?.steps[0].results?.[0].verification, "state");
+    assert.deepEqual(state.world.recoveryPlans[0], state.store.get(key, "missing-receipt")?.steps[0].plan);
+    state.reopen();
+    assert.equal((await state.engine().requestStatus(key, "missing-receipt")).steps[0].state, "confirmed");
+    assert.equal(state.world.rows.length, 1);
+    assert.equal(state.world.recoveries, 1);
+  }
+});
+
+test("state recovery transport failures retain their actual error", async () => {
+  for (const code of ["WORLD_UNAVAILABLE", "SESSION_LOST", "FORBIDDEN"]) {
+    const state = fixture();
+    state.world.loseResponse = true;
+    await state.engine().mutate(key, "recovery-offline", [mutation]);
+    state.world.receipt = undefined;
+    state.world.recoveryError = code;
+    const status = await state.engine().requestStatus(key, "recovery-offline");
+    assert.equal(status.steps[0].state, "unknown");
+    assert.equal(status.steps[0].error?.code, code);
+    assert.equal(state.world.commits, 1);
+  }
+});
+
+test("missing receipt does not confirm a deletion with a surviving affected child", async () => {
+  const state = fixture();
+  const runner = state.engine();
+  const preview = await runner.preview(key, target.uuid);
+  state.world.loseResponse = true;
+  await runner.mutate(key, "partial-delete", [{ operation: "delete", input: { uuid: target.uuid, confirmation: preview.confirmation } }]);
+  state.world.receipt = undefined;
+  state.world.changedAfterCommit = true; // The world reports a surviving affected child.
+  const status = await runner.requestStatus(key, "partial-delete");
+  assert.equal(status.steps[0].state, "unknown");
+  assert.equal(status.steps[0].error?.code, "RECEIPT_MISSING");
+  assert.equal(state.world.commits, 1);
+  assert.equal(state.world.recoveries, 1);
+});
+
+test("Change Log renders missing and unavailable state evidence", async () => {
+  const globals = globalThis as any;
+  const saved = { foundry: globals.foundry, Hooks: globals.Hooks, game: globals.game, document: globals.document };
+  globals.foundry = { applications: { api: { ApplicationV2: class {} } } };
+  globals.Hooks = { once() {} };
+  const menus: any[] = [];
+  globals.game = { user: { isGM: true }, journal: { filter: () => menus } };
+  globals.document = { createElement: () => ({ style: {}, children: [] as any[], append(...items: any[]) { this.children.push(...items); } }) };
+  try {
+    const { worldMethods } = await import("../module/world.mjs");
+    const original = worldMethods.auditList;
+    worldMethods.auditList = async () => [
+      { action: "update", target, changes: [], affected: [], verification: "state", receiptMissing: true },
+      { action: "update", target, changes: [], affected: [], verification: "state", receiptUnavailable: true }
+    ];
+    try {
+      const { ChangeLog } = await import("../module/foundry-mcp.mjs");
+      const root = await new ChangeLog()._renderHTML();
+      assert.match(root.children[0].children[2].textContent, /matching current state because the receipt was missing/);
+      assert.match(root.children[1].children[2].textContent, /matching current state because the receipt was unavailable/);
+    } finally { worldMethods.auditList = original; }
+  } finally { Object.assign(globals, saved); }
+});
+
+test("a missing receipt and divergent state remain unknown without redispatch", async () => {
+  const state = fixture();
+  state.world.loseResponse = true;
+  await state.engine().mutate(key, "divergent-state", [mutation]);
+  state.world.receipt = undefined;
+  state.world.changedAfterCommit = true;
+  const runner = state.engine();
+  for (const response of [await runner.requestStatus(key, "divergent-state"),
+    await runner.mutate(key, "divergent-state", [mutation])]) {
+    assert.equal(response.steps[0].state, "unknown");
+    assert.equal(response.steps[0].error?.code, "RECEIPT_MISSING");
+  }
+  assert.equal(state.world.commits, 1);
+  assert.equal(state.world.recoveries, 2);
+  assert.equal(state.world.rows.length, 0);
 });
 
 test("a denied middle step stops the batch and preserves the completed change", async () => {

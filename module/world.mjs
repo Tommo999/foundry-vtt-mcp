@@ -712,6 +712,9 @@ async function recover({ expectedPlan }) {
     const doc = await target(step.uuid, true);
     if (step.action === "delete") {
       if (doc) fail("UNKNOWN", "A deleted record is still present.");
+      for (const affected of step.affected) {
+        if (await target(affected.uuid, true)) fail("UNKNOWN", "An affected deleted record is still present.");
+      }
       continue;
     }
     if (!doc) fail("UNKNOWN", "A changed record is unavailable.");

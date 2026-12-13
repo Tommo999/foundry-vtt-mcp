@@ -37,7 +37,7 @@ const descriptions = {
   prepare_spell: "Prepare an assigned PF2e spell in a specific slot. Slot is zero-indexed."
 };
 
-const failureDescriptions = " Recoverable errors include WORLD_UNAVAILABLE, NOT_FOUND, FORBIDDEN, STALE, and REQUEST_ID_REUSED. Inspect request_status to recover a write after a disconnect.";
+const failureDescriptions = " Recoverable errors include WORLD_UNAVAILABLE, NOT_FOUND, FORBIDDEN, STALE, RECEIPT_MISSING, and REQUEST_ID_REUSED. Inspect request_status to recover a write after a disconnect.";
 const errorSchema = z.object({ code: z.string(), message: z.string() });
 const withError = (result: z.ZodType) => z.object({ result: result.optional(), error: errorSchema.optional() });
 const recordRef = z.object({
@@ -53,7 +53,8 @@ const outcomeSchema = z.object({
     changes: z.array(z.object({
       action: z.enum(["create", "update", "delete", "execute"]), target: resultRef, approvalId: z.string().optional(),
       changes: z.array(z.object({ field: z.string(), before: z.json(), after: z.json() })).optional(),
-      affected: z.array(recordRef).optional(), verification: z.literal("receipt").optional()
+      affected: z.array(recordRef).optional(), verification: z.enum(["receipt", "state"]).optional(),
+      receiptMissing: z.literal(true).optional(), receiptUnavailable: z.literal(true).optional()
     })),
     error: errorSchema.optional(),
     macroOutcome: z.object({ value: z.json().optional(), outputOmitted: z.literal(true).optional() }).optional()
@@ -92,7 +93,10 @@ const managedTools = new Set([
   "create_record", "patch_record", "delete_record", "reorder_journal_pages", "assign_spell", "prepare_spell", "write_batch"
 ]);
 
-type Profile = { authorize: (args: unknown) => Promise<void>; assets: boolean };
+type Profile = { authorize: (args: unknown) => Promise<void>; assets: boolean; player?: boolean };
+export function profileToolAllowed(name: string, profile?: Pick<Profile, "player">) {
+  return !profile || (managedTools.has(name) && (!profile.player || !["view_asset", "browse_assets", "search_assets", "start_asset_upload", "preview_asset_move", "move_asset", "run_macro"].includes(name)));
+}
 
 export function buildTools(engine: Engine, identity: Identity, assets = new Assets(engine), origin?: string, profile?: Profile) {
   const wrap = <Args>(handler: (args: Args) => Promise<unknown>) => wrapTool(async (args: Args) => {
@@ -102,7 +106,7 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
   const server = new McpServer({ name: "foundry-vtt-mcp", version: packageInfo.version });
   const registerTool: McpServer["registerTool"] = (name, details, handler) => {
     const registration = server.registerTool(name, details, handler);
-    if (profile && !managedTools.has(name)) registration.disable();
+    if (!profileToolAllowed(name, profile)) registration.disable();
     return registration;
   };
   registerTool("world_status", { description: "Identify the world, Foundry user and system, and check whether world operations are available.", inputSchema: z.object({}), outputSchema: connection, annotations: { readOnlyHint: true } }, wrap(() => engine.worldStatus(identity)));
@@ -116,7 +120,7 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
   registerTool("read_record", { description: "Read a visible record and its visible children by Foundry UUID.", inputSchema: z.object({ uuid, tokenActor }),
     outputSchema: withError(recordRef.extend({ data: fields, children: z.array(recordRef), active: z.boolean().optional(), linked: z.boolean().optional(), sourceActorUuid: uuid.nullable().optional() })),
     annotations: { readOnlyHint: true } }, wrap(args => engine.world.call(identity, "read", args)));
-  if (!profile || profile.assets) {
+  if (!profile || (profile.assets && !profile.player)) {
     registerTool("view_asset", {
       description: "Open an existing PNG, JPEG, GIF, or WebP image in Foundry Data for visual inspection. Use a relative path from a Foundry record or the File Picker. Requires file-browsing permission. Maximum 4 MiB.",
       inputSchema: z.object({ path: z.string().min(1).max(1024) }),

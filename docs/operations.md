@@ -139,6 +139,7 @@ After approval, try “Link Donny’s sword Strike to the sword in his inventory
 - Give each new write a unique `requestId`. If the connection drops, call `request_status` with the original ID or repeat the exact original request with that ID.
 - A `confirmed` result has a saved outcome. An `unknown` result is still being reconciled. A `rejected` or `not_run` result has no confirmed mutation. Record batches stop at the first failed or unresolved step. Image batches report each file separately.
 - If a saved record receipt confirms a write and a later edit prevents readback of the original values, the Change Log identifies those values as planned. A replay returns the saved outcome and any currently visible target identifiers.
+- If a record receipt is missing or its journal is unreachable or unprovisioned, reconciliation can confirm a write from current state; otherwise it remains `unknown` with `RECEIPT_MISSING` (or a transport error). It checks each step's target and changed fields, and for deletes that all affected records are gone—not unrelated siblings or children. Matching state cannot prove who made the change.
 - For a deletion, review the records listed by `preview_delete` before confirming with `delete_record`. Preview again if the affected records have changed.
 
 ## Storage and maintenance
