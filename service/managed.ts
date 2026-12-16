@@ -11,7 +11,8 @@ import { Engine } from "./engine.ts";
 import { Foundry, identitySchema, WorldError, type Config, type World, type WorldMethod } from "./foundry.ts";
 import { managedOAuth } from "./managed-oauth.ts";
 import { approvalAllowed, playerRoleEligible, ManagedStore, type Grant } from "./managed-storage.ts";
-import { PlayerLink } from "./player-link.ts";
+import { PlayerLink, PlayerSessionTransport } from "./player-link.ts";
+import { command } from "./transport.ts";
 import { stateDirectory, Store, type Identity } from "./storage.ts";
 import { buildTools } from "./tools.ts";
 
@@ -138,10 +139,11 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
   const { account, foundryUrl, endpoint } = cfg;
   store.bind(JSON.stringify([foundryUrl.href, account.worldId, account.userId, endpoint.href]));
   const foundry = new Foundry({ identities: [account], environmentIdentity: true }, foundryUrl.href, 90000);
+  const direct = foundry.transport(account);
   const open = new Map<string, Set<ServerResponse>>();
 
   async function authority(userId?: string) {
-    const current = await foundry.call<Authority>(account, "managed:authority", userId);
+    const current = await direct.execute<Authority>(command("managed:authority", userId));
     if (!current.ready || current.worldId !== account.worldId || current.executorId !== account.userId || !current.worldKey) throw unavailable();
     try { store.bind(current.worldKey, "foundry-world"); } catch { throw unavailable(); }
     return current;
@@ -200,7 +202,7 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
     async call<T>(identity: Identity, method: WorldMethod, args: unknown = {}) {
       if (identity.userId === account.userId && ["provision", "auditPublish"].includes(method)) {
         await authority();
-        return foundry.call<T>(account, method, method === "provision" ? playerProvisionArgs(args, account, store.active()) : args);
+        return direct.execute<T>(command(method, method === "provision" ? playerProvisionArgs(args, account, store.active()) : args));
       }
       if (identity.worldId !== account.worldId) throw forbidden();
       const currentGrant = store.get(identity.userId);
@@ -208,13 +210,13 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
         const grant = await requireGrant(identity);
         const route = playerRoute(method);
         if (route === "deny") throw forbidden();
-        if (route === "player") return await playerLink.call(grant, method, args) as T;
+        if (route === "player") return await new PlayerSessionTransport(playerLink, grant).execute<T>(command(method, args));
         if (method === "provision") args = playerProvisionArgs(args, account, store.active());
-        return foundry.call<T>(account, method, args);
+        return direct.execute<T>(command(method, args));
       }
       if (method === "recover" || method === "receipt") {
         await authority();
-        return foundry.call<T>(account, method, args);
+        return direct.execute<T>(command(method, args));
       }
       await requireGrant(identity);
       if (method === "plan" || method === "commit") {
@@ -235,7 +237,7 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
         const folder = (args as { folder?: string }).folder;
         if (folder) scopedPath(folder);
       }
-      return foundry.call<T>(account, method, args);
+      return direct.execute<T>(command(method, args));
     }
   };
 
@@ -305,7 +307,7 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
   let closing = false;
   async function pollFoundry() {
     await authority();
-    const requests = await foundry.call<Decision[]>(account, "managed:take");
+    const requests = await direct.execute<Decision[]>(command("managed:take"));
     for (const request of requests) {
       if (closing) return;
       const { key, action, id, approverId } = request;
@@ -324,10 +326,10 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
           provision = action === "approve" && grant.access === "player";
         }
       }
-      await completeBeforeProvision(() => foundry.call(account, "managed:complete", { key, result }),
-        provision ? () => foundry.call(account, "provision", playerProvisionArgs({}, account, store.active())) : undefined);
+      await completeBeforeProvision(() => direct.execute(command("managed:complete", { key, result })),
+        provision ? () => direct.execute(command("provision", playerProvisionArgs({}, account, store.active()))) : undefined);
     }
-    const members = await foundry.call<string[] | null>(account, "managed:membership");
+    const members = await direct.execute<string[] | null>(command("managed:membership"));
     if (!members) throw unavailable();
     const active = new Set<string>();
     for (const grant of store.active()) {

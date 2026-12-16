@@ -1,8 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
-import { WorldError } from "./foundry.ts";
+import { playerRoute } from "../module/command-contract.mjs";
+import type { WorldMethod } from "../module/command-contract.mjs";
 import type { Grant, ManagedStore } from "./managed-storage.ts";
+import { settle, WorldError, type Command, type CommandTransport } from "./transport.ts";
 
-type Job = { id: string; method: string; args: unknown; playerId: string };
+type Job = { id: string; method: WorldMethod; args: unknown; playerId: string };
 type Pending = { grantId: string; resolve: (value: unknown) => void; reject: (error: WorldError) => void; timer: ReturnType<typeof setTimeout>; monitor: ReturnType<typeof setInterval> };
 type Poll = { resolve: (job: Job | null) => void; timer: ReturnType<typeof setTimeout>; cleanup: () => void };
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
@@ -73,17 +75,17 @@ export class PlayerLink {
     this.#pending.delete(id);
     clearTimeout(pending.timer);
     clearInterval(pending.monitor);
-    if (payload.error) pending.reject(new WorldError(payload.error.code, payload.error.message));
-    else pending.resolve(payload.result);
+    try { pending.resolve(settle(payload.error ? { error: payload.error } : { value: payload.result })); }
+    catch (error) { pending.reject(error as WorldError); }
     return true;
   }
 
-  call(grant: Grant, method: string, args: unknown, timeoutMs = 30000): Promise<unknown> {
+  call<T = unknown>(grant: Grant, method: WorldMethod, args: unknown, timeoutMs = 30000): Promise<T> {
     if (this.#shutdown || this.#closed.has(grant.id) || this.#store.get(grant.id)?.state !== "active") {
       return Promise.reject(new WorldError("WORLD_UNAVAILABLE", "Player link is closed or revoked."));
     }
     const job: Job = { id: randomBytes(24).toString("base64url"), method, args, playerId: grant.playerId! };
-    return new Promise((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(job.id);
         clearInterval(monitor);
@@ -95,7 +97,7 @@ export class PlayerLink {
       const monitor = setInterval(() => {
         if (this.#store.get(grant.id)?.state !== "active") this.close(grant.id, "Player grant revoked or expired.");
       }, 100);
-      this.#pending.set(job.id, { grantId: grant.id, resolve, reject, timer, monitor });
+      this.#pending.set(job.id, { grantId: grant.id, resolve: value => resolve(value as T), reject, timer, monitor });
       const poll = this.#polls.get(grant.id)?.shift();
       if (poll) { clearTimeout(poll.timer); poll.resolve(job); }
       else {
@@ -118,5 +120,25 @@ export class PlayerLink {
       clearInterval(pending.monitor);
       pending.reject(new WorldError("WORLD_UNAVAILABLE", reason));
     }
+  }
+}
+
+/** Executes player-routed commands in an approved player's own Foundry session. */
+export class PlayerSessionTransport implements CommandTransport {
+  #link: PlayerLink;
+  #grant: Grant;
+  #timeoutMs: number;
+
+  constructor(link: PlayerLink, grant: Grant, timeoutMs = 30000) {
+    this.#link = link;
+    this.#grant = grant;
+    this.#timeoutMs = timeoutMs;
+  }
+
+  execute<T>(request: Command): Promise<T> {
+    if (playerRoute(request.method) !== "player") {
+      return Promise.reject(new WorldError("FORBIDDEN", "This operation is unavailable for player links."));
+    }
+    return this.#link.call<T>(this.#grant, request.method, request.args, this.#timeoutMs);
   }
 }
