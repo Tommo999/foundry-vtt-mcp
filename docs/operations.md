@@ -10,6 +10,7 @@
 | Docker cannot pull the image | Check that Docker can reach `ghcr.io` and that your quick-start bundle is from a published release. |
 | The MCP service cannot reach Foundry | Use the URL the container can reach, including Foundry's port and any path prefix. Check the [platform examples](../quickstart/README.md#2-fill-in-env). |
 | Foundry rejects the sign-in | Recopy the world and user IDs. Verify the dedicated account’s access key in `.env`, then rerun `docker compose up -d`. |
+| Foundry login is slower than the ready timeout | Set `FOUNDRY_READY_TIMEOUT_MS` in the service environment to a whole number of milliseconds from `1` to `300000`, then restart the service. It defaults to `30000` and applies to the join account selector, the redirect to `/game`, and the wait for the world and MCP module. A missing account selector reports different guidance from an account missing from the selector. A timed-out sign-in is not retried automatically. |
 | The MCP client returns `401` | In the client’s HTTP header settings, enter `Authorization` with the value `Bearer YOUR_MCP_TOKEN` from the setup command. |
 
 ## Switch to HTTPS

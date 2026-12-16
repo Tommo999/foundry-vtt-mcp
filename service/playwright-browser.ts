@@ -6,6 +6,32 @@ import { WorldError } from "./transport.ts";
 
 const worldReady = "globalThis.FoundryMcp !== undefined";
 
+export async function signIn(page: Page, identity: BrowserIdentity, endpoint: URL, readyTimeout: number) {
+  const { userId, accessKey } = identity;
+  let guidance = "Check FOUNDRY_URL and make sure the Foundry server is reachable from the MCP container.";
+  try {
+    const origin = endpoint.origin;
+    await page.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    await page.goto(new URL("game", endpoint.href.replace(/\/?$/, "/")).href, { waitUntil: "commit", timeout: 15000 });
+    if (/\/join\/?$/.test(new URL(page.url()).pathname)) {
+      const accounts = page.locator('select[name="userId"]');
+      guidance = "The Foundry join page did not show the account selector. Check FOUNDRY_URL and make sure Foundry finished loading.";
+      await accounts.waitFor({ state: "attached", timeout: readyTimeout });
+      guidance = "Check that FOUNDRY_USER_ID identifies the dedicated account in the running world.";
+      await accounts.selectOption(userId, { timeout: readyTimeout });
+      guidance = "Could not sign in. Check FOUNDRY_PASSWORD and make sure the dedicated account is available.";
+      const password = page.locator('input[name="password"]');
+      if (await password.count()) await password.fill(accessKey);
+      await page.locator('button[name="join"], button[type="submit"]').first().click({ timeout: readyTimeout });
+      await page.waitForURL(url => /\/game\/?$/.test(url.pathname), { timeout: readyTimeout, waitUntil: "commit" });
+    }
+    guidance = "Launch the expected world and enable the Foundry MCP module in Manage Modules.";
+    await page.waitForFunction(worldReady, undefined, { timeout: readyTimeout });
+  } catch {
+    throw new WorldError("WORLD_UNAVAILABLE", guidance);
+  }
+}
+
 export class PlaywrightBrowserAdapter implements BrowserAdapter {
   async connect(): Promise<BrowserConnection> {
     const { chromium } = await import("playwright");
@@ -74,7 +100,7 @@ class PlaywrightSession implements BrowserSession {
   }
 
   async #login() {
-    const { worldId, userId, accessKey } = this.#identity;
+    const { worldId, userId } = this.#identity;
     const { endpoint, profileDirectory, environmentIdentity, worldReadyTimeout } = this.#options;
     const sessionFile = join(profileDirectory, `${worldId}-${userId}.json`);
     let storageState;
@@ -89,31 +115,18 @@ class PlaywrightSession implements BrowserSession {
       if (location.origin === origin) localStorage.setItem("core.noCanvas", "true");
     }, endpoint.origin);
     const page = await this.#context.newPage();
-    let guidance = "Check FOUNDRY_URL and make sure the Foundry server is reachable from the MCP container.";
     try {
-      const origin = endpoint.origin;
-      await page.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-      await page.goto(new URL("game", endpoint.href.replace(/\/?$/, "/")).href, { waitUntil: "commit", timeout: 15000 });
-      if (/\/join\/?$/.test(new URL(page.url()).pathname)) {
-        guidance = "Check that FOUNDRY_USER_ID identifies the dedicated account in the running world.";
-        await page.locator('select[name="userId"]').selectOption(userId, { timeout: 12000 });
-        guidance = "Could not sign in. Check FOUNDRY_PASSWORD and make sure the dedicated account is available.";
-        const password = page.locator('input[name="password"]');
-        if (await password.count()) await password.fill(accessKey);
-        await page.locator('button[name="join"], button[type="submit"]').first().click({ timeout: 8000 });
-        await page.waitForURL(url => /\/game\/?$/.test(url.pathname), { timeout: 12000, waitUntil: "commit" });
-      }
-      guidance = "Launch the expected world and enable the Foundry MCP module in Manage Modules.";
-      await page.waitForFunction(worldReady, undefined, { timeout: worldReadyTimeout });
+      await signIn(page, this.#identity, endpoint, worldReadyTimeout);
       if (!environmentIdentity) {
         const state = await this.#context.storageState();
         await writeFile(sessionFile, JSON.stringify(state), { mode: 0o600 });
       }
       this.#page = page;
       return page;
-    } catch {
+    } catch (error) {
       await this.close();
-      throw new WorldError("WORLD_UNAVAILABLE", guidance);
+      if (error instanceof WorldError) throw error;
+      throw new WorldError("WORLD_UNAVAILABLE", "Launch the expected world and enable the Foundry MCP module in Manage Modules.");
     }
   }
 }

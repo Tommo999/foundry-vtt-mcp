@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { Page } from "playwright";
 import type { BrowserAdapter, BrowserSession } from "../service/browser.ts";
 import { Foundry, WorldError } from "../service/foundry.ts";
+import { signIn } from "../service/playwright-browser.ts";
 import { command } from "../service/transport.ts";
 
 const identity = { worldId: "world", userId: "FoundryGMUser001" };
@@ -19,6 +21,7 @@ type FakeState = {
   sessionCloses: number;
   logouts: number;
   connectionCloses: number;
+  sessionOptions?: { worldReadyTimeout: number };
   disconnectListeners: (() => void)[];
   bridgeCalls: { method: string; args: unknown }[];
   worldId: string;
@@ -77,8 +80,9 @@ function fakeBrowser() {
       }
       state.connectionCount++;
       return {
-        open() {
+        open(_identity, options) {
           state.contextOpens++;
+          state.sessionOptions = options;
           const session: BrowserSession = {
             async open() {},
             async evaluate(script: (input: any) => any, input: any) {
@@ -241,4 +245,110 @@ test("a command timeout closes the session as SESSION_LOST without replay", asyn
   assert.deepEqual(await transport.execute(command("read", { uuid: "Actor.next" })),
     { ok: true, method: "read", args: { uuid: "Actor.next" } });
   assert.equal(state.evaluateCount, 2);
+});
+
+test("FOUNDRY_READY_TIMEOUT_MS sets the default login timeout and rejects values outside its bounds", async () => {
+  const previous = process.env.FOUNDRY_READY_TIMEOUT_MS;
+  const openWith = async (configured: string | undefined, programmatic?: number) => {
+    if (configured === undefined) delete process.env.FOUNDRY_READY_TIMEOUT_MS;
+    else process.env.FOUNDRY_READY_TIMEOUT_MS = configured;
+    const { state, adapter } = fakeBrowser();
+    const world = new Foundry({ identities: [profile] }, "http://127.0.0.1:18000", programmatic, adapter);
+    await world.transport(identity).execute(command("status", {}));
+    return state.sessionOptions?.worldReadyTimeout;
+  };
+  try {
+    assert.equal(await openWith(undefined), 30000);
+    assert.equal(await openWith(""), 30000);
+    assert.equal(await openWith("60000"), 60000);
+    assert.equal(await openWith("60000", 50), 50, "an explicit programmatic timeout still wins");
+    for (const invalid of ["0", "-1", "1.5", "abc", "300001"]) {
+      process.env.FOUNDRY_READY_TIMEOUT_MS = invalid;
+      assert.throws(() => new Foundry({ identities: [profile] }, "http://127.0.0.1:18000"),
+        /FOUNDRY_READY_TIMEOUT_MS/);
+    }
+    process.env.FOUNDRY_READY_TIMEOUT_MS = "0";
+    assert.doesNotThrow(() => new Foundry({ identities: [profile] }, "http://127.0.0.1:18000", 50));
+  } finally {
+    if (previous === undefined) delete process.env.FOUNDRY_READY_TIMEOUT_MS;
+    else process.env.FOUNDRY_READY_TIMEOUT_MS = previous;
+  }
+});
+
+function fakeSignInPage(behavior: { selectMissing?: boolean; accountMissing?: boolean; gameReadyMissing?: boolean } = {}) {
+  const calls: { name: string; selector?: string; value?: unknown; options?: any }[] = [];
+  let currentUrl = "http://foundry.example.test/vtt/join";
+  const page = {
+    async route(_pattern: string, _handler: unknown) { calls.push({ name: "route" }); },
+    async goto(url: string, options: unknown) { calls.push({ name: "goto", value: url, options }); },
+    url() { return currentUrl; },
+    locator(selector: string) {
+      if (selector === 'select[name="userId"]') return {
+        async waitFor(options: unknown) {
+          calls.push({ name: "selectWaitFor", selector, options });
+          if (behavior.selectMissing) throw new Error("Timeout waiting for selector");
+        },
+        async selectOption(value: string, options: unknown) {
+          calls.push({ name: "selectOption", selector, value, options });
+          if (behavior.accountMissing) throw new Error("Timeout waiting for option");
+        }
+      };
+      if (selector === 'input[name="password"]') return {
+        async count() { calls.push({ name: "passwordCount", selector }); return 1; },
+        async fill(value: string) { calls.push({ name: "passwordFill", selector, value }); }
+      };
+      if (selector === 'button[name="join"], button[type="submit"]') return {
+        first() {
+          return { async click(options: unknown) { calls.push({ name: "joinClick", selector, options }); } };
+        }
+      };
+      throw new Error(`Unexpected locator: ${selector}`);
+    },
+    async waitForURL(predicate: (url: URL) => boolean, options: unknown) {
+      calls.push({ name: "waitForURL", options });
+      currentUrl = "http://foundry.example.test/vtt/game";
+      assert.equal(predicate(new URL(currentUrl)), true);
+    },
+    async waitForFunction(script: string, _arg: undefined, options: unknown) {
+      calls.push({ name: "waitForFunction", value: script, options });
+      if (behavior.gameReadyMissing) throw new Error("Timeout waiting for world ready");
+    }
+  };
+  return { calls, page: page as unknown as Page };
+}
+
+test("slow join sign-in applies the configured ready timeout to selector, redirect, and world readiness", async () => {
+  const { calls, page } = fakeSignInPage();
+  const credentials = { ...identity, accessKey: "secret" };
+  await signIn(page, credentials, new URL("https://foundry.example.test/vtt/"), 90000);
+  const find = (name: string) => calls.find(call => call.name === name);
+  assert.equal(find("goto")?.value, "https://foundry.example.test/vtt/game");
+  assert.equal(find("selectWaitFor")?.options.timeout, 90000);
+  assert.equal(find("selectOption")?.value, identity.userId);
+  assert.equal(find("selectOption")?.options.timeout, 90000);
+  assert.equal(find("joinClick")?.options.timeout, 90000);
+  assert.equal(find("waitForURL")?.options.timeout, 90000);
+  assert.equal(find("waitForURL")?.options.waitUntil, "commit");
+  assert.equal(find("passwordFill")?.value, "secret");
+  assert.equal(find("waitForFunction")?.options.timeout, 90000);
+});
+
+test("join sign-in diagnostics separate a missing account selector from a missing account", async () => {
+  const credentials = { ...identity, accessKey: "secret" };
+  const endpoint = new URL("https://foundry.example.test/vtt/");
+  const missingSelect = fakeSignInPage({ selectMissing: true });
+  await assert.rejects(signIn(missingSelect.page, credentials, endpoint, 60000),
+    (error: any) => error instanceof WorldError && error.code === "WORLD_UNAVAILABLE" &&
+      /did not show the account selector/.test(error.message) && !/FOUNDRY_USER_ID/.test(error.message));
+  assert.equal(missingSelect.calls.some(call => call.name === "selectOption"), false);
+
+  const missingAccount = fakeSignInPage({ accountMissing: true });
+  await assert.rejects(signIn(missingAccount.page, credentials, endpoint, 60000),
+    (error: any) => error instanceof WorldError && error.code === "WORLD_UNAVAILABLE" &&
+      /FOUNDRY_USER_ID identifies the dedicated account/.test(error.message) && !/account selector/.test(error.message));
+
+  const missingWorld = fakeSignInPage({ gameReadyMissing: true });
+  await assert.rejects(signIn(missingWorld.page, credentials, endpoint, 60000),
+    (error: any) => error instanceof WorldError && error.code === "WORLD_UNAVAILABLE" &&
+      /Launch the expected world/.test(error.message));
 });

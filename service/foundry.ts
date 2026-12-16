@@ -28,6 +28,17 @@ export type WorldStatus = Identity & {
 const profileDir = process.env.BROWSER_DIRECTORY ?? join(stateDirectory, "profiles");
 export const configPath = join(stateDirectory, "identities.json");
 const identityVariables = ["FOUNDRY_WORLD_ID", "FOUNDRY_USER_ID", "FOUNDRY_PASSWORD"] as const;
+const defaultReadyTimeout = 30000;
+const maxReadyTimeout = 300000;
+
+function configuredReadyTimeout(value = process.env.FOUNDRY_READY_TIMEOUT_MS) {
+  if (value === undefined || value.trim() === "") return defaultReadyTimeout;
+  const timeout = Number(value);
+  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > maxReadyTimeout) {
+    throw new Error(`Set FOUNDRY_READY_TIMEOUT_MS to a whole number of milliseconds from 1 to ${maxReadyTimeout}.`);
+  }
+  return timeout;
+}
 
 function identityKey(identity: Identity) { return `${identity.worldId}:${identity.userId}`; }
 
@@ -182,7 +193,8 @@ export class Foundry implements World {
   #worldReadyTimeout: number;
   #commandTimeout: number;
 
-  constructor(config: Config, foundryUrl = process.env.FOUNDRY_URL ?? "http://127.0.0.1:18000", worldReadyTimeout = 30000,
+  constructor(config: Config, foundryUrl = process.env.FOUNDRY_URL ?? "http://127.0.0.1:18000",
+    worldReadyTimeout = configuredReadyTimeout(),
     browser: BrowserAdapter = new PlaywrightBrowserAdapter(), commandTimeout = 30000) {
     this.#config = config;
     this.#worldReadyTimeout = worldReadyTimeout;
