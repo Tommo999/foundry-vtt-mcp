@@ -23,9 +23,9 @@ test("player dispatch and tool profile fail closed for privileged methods", () =
   assert.equal(playerRoute("provision"), "executor");
   for (const method of ["auditPublish", "auditGm", "unknown"]) assert.equal(playerRoute(method), "deny");
   for (const method of ["status", "search", "read", "plan", "commit", "receipt", "recover"]) assert.equal(playerRoute(method), "player");
-  assert.equal(profileToolAllowed("run_macro", { player: true }), false);
-  assert.equal(profileToolAllowed("view_asset", { player: true }), false);
-  assert.equal(profileToolAllowed("read_record", { player: true }), true);
+  assert.equal(profileToolAllowed("run_macro", { assets: true, player: true }), false);
+  assert.equal(profileToolAllowed("view_asset", { assets: true, player: true }), false);
+  assert.equal(profileToolAllowed("read_record", { assets: true, player: true }), true);
 });
 
 test("player grant visibility, decisions and provision identities", () => {

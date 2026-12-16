@@ -1,4 +1,6 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, type ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { AnySchema, ZodRawShapeCompat } from "@modelcontextprotocol/sdk/server/zod-compat.js";
+import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod";
 import packageInfo from "../package.json" with { type: "json" };
 import { Assets } from "./assets.ts";
@@ -87,15 +89,54 @@ function wrapTool<Arguments>(handler: (args: Arguments) => Promise<unknown>) {
   };
 }
 
-const managedTools = new Set([
-  "world_status", "search_records", "read_record", "view_asset", "browse_assets", "search_assets",
-  "start_asset_upload", "preview_asset_move", "move_asset", "preview_delete", "request_status",
-  "create_record", "patch_record", "delete_record", "reorder_journal_pages", "assign_spell", "prepare_spell", "write_batch"
-]);
+type ToolCapability = "common" | "assets" | "local-only";
 
+const toolCapabilities = {
+  world_status: "common",
+  search_records: "common",
+  read_record: "common",
+  view_asset: "assets",
+  browse_assets: "assets",
+  search_assets: "assets",
+  start_asset_upload: "assets",
+  preview_asset_move: "assets",
+  move_asset: "assets",
+  preview_delete: "common",
+  request_status: "common",
+  run_macro: "local-only",
+  create_record: "common",
+  patch_record: "common",
+  delete_record: "common",
+  reorder_journal_pages: "common",
+  assign_spell: "common",
+  prepare_spell: "common",
+  write_batch: "common"
+} as const satisfies Record<string, ToolCapability>;
+
+type ToolName = keyof typeof toolCapabilities;
 type Profile = { authorize: (args: unknown) => Promise<void>; assets: boolean; player?: boolean };
-export function profileToolAllowed(name: string, profile?: Pick<Profile, "player">) {
-  return !profile || (managedTools.has(name) && (!profile.player || !["view_asset", "browse_assets", "search_assets", "start_asset_upload", "preview_asset_move", "move_asset", "run_macro"].includes(name)));
+type ProfileAccess = Pick<Profile, "assets" | "player">;
+
+function isToolName(name: string): name is ToolName {
+  return Object.hasOwn(toolCapabilities, name);
+}
+
+function toolAllowed(name: ToolName, access?: ProfileAccess): boolean {
+  if (!access) return true;
+  const capability = toolCapabilities[name];
+  switch (capability) {
+    case "common": return true;
+    case "assets": return access.assets === true && !access.player;
+    case "local-only": return false;
+    default: {
+      const unhandled: never = capability;
+      return unhandled;
+    }
+  }
+}
+
+export function profileToolAllowed(name: string, access?: ProfileAccess) {
+  return !access || (isToolName(name) && toolAllowed(name, access));
 }
 
 export function buildTools(engine: Engine, identity: Identity, assets = new Assets(engine), origin?: string, profile?: Profile) {
@@ -104,11 +145,13 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
     return handler(args);
   });
   const server = new McpServer({ name: "foundry-vtt-mcp", version: packageInfo.version });
-  const registerTool: McpServer["registerTool"] = (name, details, handler) => {
-    const registration = server.registerTool(name, details, handler);
-    if (!profileToolAllowed(name, profile)) registration.disable();
-    return registration;
-  };
+  function registerTool<OutputArgs extends ZodRawShapeCompat | AnySchema, InputArgs extends undefined | ZodRawShapeCompat | AnySchema = undefined>(
+    name: ToolName,
+    details: { title?: string; description?: string; inputSchema?: InputArgs; outputSchema?: OutputArgs; annotations?: ToolAnnotations; _meta?: Record<string, unknown> },
+    handler: ToolCallback<InputArgs>
+  ) {
+    if (toolAllowed(name, profile)) server.registerTool(name, details, handler);
+  }
   registerTool("world_status", { description: "Identify the world, Foundry user and system, and check whether world operations are available.", inputSchema: z.object({}), outputSchema: connection, annotations: { readOnlyHint: true } }, wrap(() => engine.worldStatus(identity)));
   registerTool("search_records", {
     description: "Search only records visible to this Foundry user. Select an exact UUID before writing. Pages, owned items and placed tokens can be scoped by their parent.",
@@ -120,74 +163,72 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
   registerTool("read_record", { description: "Read a visible record and its visible children by Foundry UUID.", inputSchema: z.object({ uuid, tokenActor }),
     outputSchema: withError(recordRef.extend({ data: fields, children: z.array(recordRef), active: z.boolean().optional(), linked: z.boolean().optional(), sourceActorUuid: uuid.nullable().optional() })),
     annotations: { readOnlyHint: true } }, wrap(args => engine.world.call(identity, "read", args)));
-  if (!profile || (profile.assets && !profile.player)) {
-    registerTool("view_asset", {
-      description: "Open an existing PNG, JPEG, GIF, or WebP image in Foundry Data for visual inspection. Use a relative path from a Foundry record or the File Picker. Requires file-browsing permission. Maximum 4 MiB.",
-      inputSchema: z.object({ path: z.string().min(1).max(1024) }),
-      outputSchema: withError(z.object({ path: z.string(), mimeType: z.string(), size: z.number().int().positive() })),
-      annotations: { readOnlyHint: true, openWorldHint: false }
-    }, async args => {
-      try {
-        await profile?.authorize(args);
-        const { data, ...metadata } = await engine.world.call<{ data: string; path: string; mimeType: string; size: number }>(identity, "viewAsset", args);
-        return {
-          structuredContent: { result: metadata },
-          content: [{ type: "text" as const, text: metadata.path }, { type: "image" as const, data, mimeType: metadata.mimeType }]
-        };
-      } catch (error) {
-        return toolFailure(error);
-      }
-    });
-    const assetPath = z.string().min(1).max(1024);
-    const folder = z.string().max(1024);
-    const offset = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
-    const limit = z.number().int().min(1).max(100).optional();
-    const cursor = z.object({ folder, offset });
-    const image = z.object({ path: assetPath, mimeType: z.string() });
-    const readOnly = { readOnlyHint: true, openWorldHint: false };
-    registerTool("browse_assets", {
-      description: "List visible folders and supported images in a Foundry Data folder. Omit folder to start at the root. Continue using nextOffset.",
-      inputSchema: z.object({ folder: folder.optional(), offset: offset.optional(), limit }),
-      outputSchema: withError(z.object({
-        entries: z.array(z.object({ path: assetPath, kind: z.enum(["folder", "image"]), mimeType: z.string().optional() })),
-        nextOffset: offset.nullable()
-      })), annotations: readOnly
-    }, wrap(args => engine.world.call(identity, "browseAssets", args)));
-    registerTool("search_assets", {
-      description: "Search visible Foundry Data folders recursively by case-insensitive image filename. Pass nextCursor with the same query and folder to continue, even if a page has no matches.",
-      inputSchema: z.object({ folder: folder.optional(), query: z.string().trim().min(1).max(200), cursor: cursor.optional(), limit }),
-      outputSchema: withError(z.object({ entries: z.array(image), nextCursor: cursor.nullable() })), annotations: readOnly
-    }, wrap(args => engine.world.call(identity, "searchAssets", args)));
-    registerTool("start_asset_upload", {
-      description: "Create a private single-use HTTPS link and give it to the user to select up to 20 images. Uploads go under assets/mcp-managed. Track each file with request_status.",
-      inputSchema: z.object({ destinationFolder: assetPath, requestId }),
-      outputSchema: withError(outcomeSchema.extend({ uploadUrl: z.string().optional(), expiresAt: z.string().optional() })),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
-    }, wrap(args => assets.startUpload(identity, args.destinationFolder, args.requestId, origin)));
-    const assetMove = z.object({ sourcePath: assetPath, destinationFolder: assetPath });
-    registerTool("preview_asset_move", {
-      description: "Check a managed image move for world references and destination collisions. Show the preview and get user confirmation before moving. Requires a GM.",
-      inputSchema: assetMove,
-      outputSchema: withError(z.object({
-        source: assetPath, destination: assetPath, blocked: z.boolean(), destinationExists: z.boolean(),
-        confirmation: z.string().optional(),
-        references: z.array(z.object({ uuid, name: z.string(), documentName: z.string() }))
-      })), annotations: readOnly
-    }, wrap(async args => {
-      const { fingerprint, ...preview } = await assets.previewMove(identity, args.sourcePath, args.destinationFolder);
-      return preview;
-    }));
-    registerTool("move_asset", {
-      description: "Move a managed image after user confirmation. Use a current preview and a new request ID. Requires a GM.",
-      inputSchema: assetMove.extend({ confirmation: z.string().regex(/^\d{13}\.[a-f0-9]{64}$/), requestId }),
-      outputSchema: outcome, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
-    }, wrap(args => assets.move(identity, args.sourcePath, args.destinationFolder, args.confirmation, args.requestId)));
-  }
+  registerTool("view_asset", {
+    description: "Open an existing PNG, JPEG, GIF, or WebP image in Foundry Data for visual inspection. Use a relative path from a Foundry record or the File Picker. Requires file-browsing permission. Maximum 4 MiB.",
+    inputSchema: z.object({ path: z.string().min(1).max(1024) }),
+    outputSchema: withError(z.object({ path: z.string(), mimeType: z.string(), size: z.number().int().positive() })),
+    annotations: { readOnlyHint: true, openWorldHint: false }
+  }, async args => {
+    try {
+      await profile?.authorize(args);
+      const { data, ...metadata } = await engine.world.call<{ data: string; path: string; mimeType: string; size: number }>(identity, "viewAsset", args);
+      return {
+        structuredContent: { result: metadata },
+        content: [{ type: "text" as const, text: metadata.path }, { type: "image" as const, data, mimeType: metadata.mimeType }]
+      };
+    } catch (error) {
+      return toolFailure(error);
+    }
+  });
+  const assetPath = z.string().min(1).max(1024);
+  const folder = z.string().max(1024);
+  const offset = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+  const limit = z.number().int().min(1).max(100).optional();
+  const cursor = z.object({ folder, offset });
+  const image = z.object({ path: assetPath, mimeType: z.string() });
+  const readOnly = { readOnlyHint: true, openWorldHint: false };
+  registerTool("browse_assets", {
+    description: "List visible folders and supported images in a Foundry Data folder. Omit folder to start at the root. Continue using nextOffset.",
+    inputSchema: z.object({ folder: folder.optional(), offset: offset.optional(), limit }),
+    outputSchema: withError(z.object({
+      entries: z.array(z.object({ path: assetPath, kind: z.enum(["folder", "image"]), mimeType: z.string().optional() })),
+      nextOffset: offset.nullable()
+    })), annotations: readOnly
+  }, wrap(args => engine.world.call(identity, "browseAssets", args)));
+  registerTool("search_assets", {
+    description: "Search visible Foundry Data folders recursively by case-insensitive image filename. Pass nextCursor with the same query and folder to continue, even if a page has no matches.",
+    inputSchema: z.object({ folder: folder.optional(), query: z.string().trim().min(1).max(200), cursor: cursor.optional(), limit }),
+    outputSchema: withError(z.object({ entries: z.array(image), nextCursor: cursor.nullable() })), annotations: readOnly
+  }, wrap(args => engine.world.call(identity, "searchAssets", args)));
+  registerTool("start_asset_upload", {
+    description: "Create a private single-use HTTPS link and give it to the user to select up to 20 images. Uploads go under assets/mcp-managed. Track each file with request_status.",
+    inputSchema: z.object({ destinationFolder: assetPath, requestId }),
+    outputSchema: withError(outcomeSchema.extend({ uploadUrl: z.string().optional(), expiresAt: z.string().optional() })),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  }, wrap(args => assets.startUpload(identity, args.destinationFolder, args.requestId, origin)));
+  const assetMove = z.object({ sourcePath: assetPath, destinationFolder: assetPath });
+  registerTool("preview_asset_move", {
+    description: "Check a managed image move for world references and destination collisions. Show the preview and get user confirmation before moving. Requires a GM.",
+    inputSchema: assetMove,
+    outputSchema: withError(z.object({
+      source: assetPath, destination: assetPath, blocked: z.boolean(), destinationExists: z.boolean(),
+      confirmation: z.string().optional(),
+      references: z.array(z.object({ uuid, name: z.string(), documentName: z.string() }))
+    })), annotations: readOnly
+  }, wrap(async args => {
+    const { fingerprint, ...preview } = await assets.previewMove(identity, args.sourcePath, args.destinationFolder);
+    return preview;
+  }));
+  registerTool("move_asset", {
+    description: "Move a managed image after user confirmation. Use a current preview and a new request ID. Requires a GM.",
+    inputSchema: assetMove.extend({ confirmation: z.string().regex(/^\d{13}\.[a-f0-9]{64}$/), requestId }),
+    outputSchema: outcome, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
+  }, wrap(args => assets.move(identity, args.sourcePath, args.destinationFolder, args.confirmation, args.requestId)));
   registerTool("preview_delete", { description: "List the exact records affected by deletion. Show the preview to the user and get confirmation before deleting.", inputSchema: z.object({ uuid }),
     outputSchema: withError(z.object({ worldId: z.string(), target: recordRef, affected: z.array(recordRef), confirmation: z.string() })),
     annotations: { readOnlyHint: true } }, wrap(args => engine.preview(identity, args.uuid)));
   registerTool("request_status", { description: "Retrieve the per-operation result for an earlier document, asset, or macro request, including confirmed, unknown, rejected, and not-run steps.", inputSchema: z.object({ requestId }), outputSchema: outcome, annotations: { readOnlyHint: true } }, wrap(async args => await assets.status(identity, args.requestId) ?? engine.requestStatus(identity, args.requestId)));
-  if (!profile) registerTool("run_macro", {
+  registerTool("run_macro", {
     description: "Run a GM-approved world script macro by UUID as the connected full Gamemaster. Pass custom named JSON arguments. Scripts may change world data. Use request_status to check an interrupted run before considering a new request ID.",
     inputSchema: z.object({
       macroUuid: z.string().regex(/^Macro\.[a-z0-9]{16}$/i), requestId,
@@ -196,7 +237,7 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
     }),
     outputSchema: outcome, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
   }, wrap(args => engine.runMacro(identity, args.requestId, args.macroUuid, args.args ?? {})));
-  const names = { create: "create_record", patch: "patch_record", delete: "delete_record", reorder: "reorder_journal_pages", assign_spell: "assign_spell", prepare_spell: "prepare_spell" };
+  const names = { create: "create_record", patch: "patch_record", delete: "delete_record", reorder: "reorder_journal_pages", assign_spell: "assign_spell", prepare_spell: "prepare_spell" } as const;
   for (const operation of Object.keys(names) as (keyof typeof names)[]) {
     const inputSchema = entry[operation].extend({ requestId });
     registerTool(names[operation], { description: descriptions[operation] + failureDescriptions,
