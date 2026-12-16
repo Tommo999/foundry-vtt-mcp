@@ -1,6 +1,6 @@
 # Operations and tool guide
 
-[Back to the README](../README.md) · [Troubleshooting](#troubleshooting) · [HTTPS](#switch-to-https) · [Tool guide](#tool-guide) · [Script macros](#script-macros) · [Storage and maintenance](#storage-and-maintenance) · [Development](#development)
+[Back to the README](../README.md) · [Troubleshooting](#troubleshooting) · [HTTPS](#switch-to-https) · [Tool guide](#tool-guide) · [Script macros](#script-macros) · [Tool permissions](#tool-permissions) · [Storage and maintenance](#storage-and-maintenance) · [Development](#development)
 
 ## Troubleshooting
 
@@ -141,6 +141,30 @@ After approval, try “Link Donny’s sword Strike to the sword in his inventory
 - If a saved record receipt confirms a write and a later edit prevents readback of the original values, the Change Log identifies those values as planned. A replay returns the saved outcome and any currently visible target identifiers.
 - If a record receipt is missing or its journal is unreachable or unprovisioned, reconciliation can confirm a write from current state; otherwise it remains `unknown` with `RECEIPT_MISSING` (or a transport error). It checks each step's target and changed fields, and for deletes that all affected records are gone—not unrelated siblings or children. Matching state cannot prove who made the change.
 - For a deletion, review the records listed by `preview_delete` before confirming with `delete_record`. Preview again if the affected records have changed.
+
+## Tool permissions
+
+Set `MCP_TOOL_POLICY` in the service environment when a deployment needs narrower MCP connections. When the variable is unset or empty, every connection keeps the existing tool set and capabilities. When it is set, the service reads it for each authenticated MCP request and applies the matching rule to that connection.
+
+A policy entry can only remove tools. It never adds a tool that the connection profile lacks. Asset tools stay unavailable on a managed connection without `MCP_MANAGED_ASSET_STORE_ROOT` or to a player grant. `run_macro` stays unavailable on every managed connection.
+
+The JSON object contains an `identities` array. Each entry names one exact `worldId` and `userId`, then sets either the `read-only` preset or an allowlist of tool names. A connection that no entry names keeps its existing tools. An entry with an empty `tools` array removes every tool for that identity.
+
+```json
+{
+  "identities": [
+    { "worldId": "my-world", "userId": "FoundryGMUser001", "preset": "read-only" },
+    { "worldId": "my-world", "userId": "Assistant00000001", "tools": ["world_status", "search_records", "read_record"] }
+  ]
+}
+```
+
+- **Local connections.** `worldId` and `userId` come from the identity in `identities.json` or the `FOUNDRY_WORLD_ID` and `FOUNDRY_USER_ID` variables. Each bearer token maps to that pair.
+- **Managed connections.** `worldId` is the managed Foundry world ID. `userId` is the grant ID stored in `managed-access.sqlite` in the managed state directory, not the approving Foundry user ID. Each grant matches its own entry, so a rule for one grant never applies to another grant. Managed grants still follow the [managed access](managed-access.md) profile rules.
+- **Read-only preset.** The `read-only` preset allows `world_status`, `search_records`, `read_record`, `preview_delete`, `request_status`, and the asset read tools `view_asset`, `browse_assets`, `search_assets`, and `preview_asset_move` when the connection profile allows assets.
+- **Explicit allowlists.** The `tools` list accepts only tool names that this service release provides. List the tool for each write operation that you want to allow. To use `write_batch`, list `write_batch` and every operation tool that its steps may use, such as `create_record` or `patch_record`. The service rejects the whole batch before any write when a step uses a denied operation.
+- **Macros.** Omitting `run_macro` removes macro execution for a local connection. Managed connections never expose `run_macro`, and `write_batch` cannot carry `run_macro` or an unknown operation.
+- **Invalid configuration.** A value that is not valid JSON, has unknown keys or tool names, repeats an identity or tool name, or combines `preset` with `tools` disables every MCP tool for every connection and logs an error. Fix `MCP_TOOL_POLICY` and restart the service to apply the change.
 
 ## Storage and maintenance
 

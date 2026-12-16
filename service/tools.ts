@@ -7,6 +7,7 @@ import { Assets } from "./assets.ts";
 import { Engine } from "./engine.ts";
 import { WorldError } from "./foundry.ts";
 import type { Identity } from "./storage.ts";
+import { isToolName, loadToolPolicy, toolAllowedByPolicy, toolRegistry, type ToolName, type ToolPolicy } from "./tool-policy.ts";
 
 const uuid = z.string().min(3).max(300);
 const requestId = z.string().min(8).max(128).regex(/^[a-zA-Z0-9._:-]+$/).describe("A new client-generated ID, reused only to recover this exact request.");
@@ -89,41 +90,17 @@ function wrapTool<Arguments>(handler: (args: Arguments) => Promise<unknown>) {
   };
 }
 
-type ToolCapability = "common" | "assets" | "local-only";
-
-const toolCapabilities = {
-  world_status: "common",
-  search_records: "common",
-  read_record: "common",
-  view_asset: "assets",
-  browse_assets: "assets",
-  search_assets: "assets",
-  start_asset_upload: "assets",
-  preview_asset_move: "assets",
-  move_asset: "assets",
-  preview_delete: "common",
-  request_status: "common",
-  run_macro: "local-only",
-  create_record: "common",
-  patch_record: "common",
-  delete_record: "common",
-  reorder_journal_pages: "common",
-  assign_spell: "common",
-  prepare_spell: "common",
-  write_batch: "common"
-} as const satisfies Record<string, ToolCapability>;
-
-type ToolName = keyof typeof toolCapabilities;
 type Profile = { authorize: (args: unknown) => Promise<void>; assets: boolean; player?: boolean };
 type ProfileAccess = Pick<Profile, "assets" | "player">;
 
-function isToolName(name: string): name is ToolName {
-  return Object.hasOwn(toolCapabilities, name);
-}
+const mutationTools = {
+  create: "create_record", patch: "patch_record", delete: "delete_record",
+  reorder: "reorder_journal_pages", assign_spell: "assign_spell", prepare_spell: "prepare_spell"
+} as const satisfies Record<string, ToolName>;
 
 function toolAllowed(name: ToolName, access?: ProfileAccess): boolean {
   if (!access) return true;
-  const capability = toolCapabilities[name];
+  const capability = toolRegistry[name].capability;
   switch (capability) {
     case "common": return true;
     case "assets": return access.assets === true && !access.player;
@@ -139,9 +116,29 @@ export function profileToolAllowed(name: string, access?: ProfileAccess) {
   return !access || (isToolName(name) && toolAllowed(name, access));
 }
 
-export function buildTools(engine: Engine, identity: Identity, assets = new Assets(engine), origin?: string, profile?: Profile) {
-  const wrap = <Args>(handler: (args: Args) => Promise<unknown>) => wrapTool(async (args: Args) => {
+function assertBatchAllowed(args: unknown, available: (name: ToolName) => boolean) {
+  const steps = (args as { steps?: unknown } | null)?.steps;
+  if (!Array.isArray(steps) || !steps.length) throw new WorldError("FORBIDDEN", "This batch request is not available for this connection.");
+  for (const step of steps) {
+    const operation = step && typeof step === "object" ? (step as { operation?: unknown }).operation : undefined;
+    if (typeof operation !== "string" || !Object.hasOwn(mutationTools, operation)) {
+      throw new WorldError("FORBIDDEN", "This batch operation is not available for this connection.");
+    }
+    const required = mutationTools[operation as keyof typeof mutationTools];
+    if (!available(required)) throw new WorldError("FORBIDDEN", `Batch operations require the ${required} tool for this connection.`);
+  }
+}
+
+export function buildTools(engine: Engine, identity: Identity, assets = new Assets(engine), origin?: string, profile?: Profile, policy?: ToolPolicy) {
+  const activePolicy = policy ?? loadToolPolicy();
+  const available = (name: ToolName) => toolAllowed(name, profile) && toolAllowedByPolicy(activePolicy, identity, name);
+  const enter = async (name: ToolName, args: unknown) => {
+    if (!available(name)) throw new WorldError("FORBIDDEN", "This tool is not available for this connection.");
+    if (name === "write_batch") assertBatchAllowed(args, available);
     await profile?.authorize(args);
+  };
+  const wrap = <Args>(name: ToolName, handler: (args: Args) => Promise<unknown>) => wrapTool(async (args: Args) => {
+    await enter(name, args);
     return handler(args);
   });
   const server = new McpServer({ name: "foundry-vtt-mcp", version: packageInfo.version });
@@ -150,19 +147,19 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
     details: { title?: string; description?: string; inputSchema?: InputArgs; outputSchema?: OutputArgs; annotations?: ToolAnnotations; _meta?: Record<string, unknown> },
     handler: ToolCallback<InputArgs>
   ) {
-    if (toolAllowed(name, profile)) server.registerTool(name, details, handler);
+    if (available(name)) server.registerTool(name, details, handler);
   }
-  registerTool("world_status", { description: "Identify the world, Foundry user and system, and check whether world operations are available.", inputSchema: z.object({}), outputSchema: connection, annotations: { readOnlyHint: true } }, wrap(() => engine.worldStatus(identity)));
+  registerTool("world_status", { description: "Identify the world, Foundry user and system, and check whether world operations are available.", inputSchema: z.object({}), outputSchema: connection, annotations: { readOnlyHint: true } }, wrap("world_status", () => engine.worldStatus(identity)));
   registerTool("search_records", {
     description: "Search only records visible to this Foundry user. Select an exact UUID before writing. Pages, owned items and placed tokens can be scoped by their parent.",
     inputSchema: z.object({ family, query: z.string().max(200).optional(), parentUuid: uuid.optional(),
       offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(100).optional(), compendium: z.boolean().optional() }),
     outputSchema: withError(z.object({ worldId: z.string(), records: z.array(recordRef), nextOffset: z.number().nullable() })),
     annotations: { readOnlyHint: true }
-  }, wrap(args => engine.world.call(identity, "search", args)));
+  }, wrap("search_records", args => engine.world.call(identity, "search", args)));
   registerTool("read_record", { description: "Read a visible record and its visible children by Foundry UUID.", inputSchema: z.object({ uuid, tokenActor }),
     outputSchema: withError(recordRef.extend({ data: fields, children: z.array(recordRef), active: z.boolean().optional(), linked: z.boolean().optional(), sourceActorUuid: uuid.nullable().optional() })),
-    annotations: { readOnlyHint: true } }, wrap(args => engine.world.call(identity, "read", args)));
+    annotations: { readOnlyHint: true } }, wrap("read_record", args => engine.world.call(identity, "read", args)));
   registerTool("view_asset", {
     description: "Open an existing PNG, JPEG, GIF, or WebP image in Foundry Data for visual inspection. Use a relative path from a Foundry record or the File Picker. Requires file-browsing permission. Maximum 4 MiB.",
     inputSchema: z.object({ path: z.string().min(1).max(1024) }),
@@ -170,7 +167,7 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
     annotations: { readOnlyHint: true, openWorldHint: false }
   }, async args => {
     try {
-      await profile?.authorize(args);
+      await enter("view_asset", args);
       const { data, ...metadata } = await engine.world.call<{ data: string; path: string; mimeType: string; size: number }>(identity, "viewAsset", args);
       return {
         structuredContent: { result: metadata },
@@ -194,18 +191,18 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
       entries: z.array(z.object({ path: assetPath, kind: z.enum(["folder", "image"]), mimeType: z.string().optional() })),
       nextOffset: offset.nullable()
     })), annotations: readOnly
-  }, wrap(args => engine.world.call(identity, "browseAssets", args)));
+  }, wrap("browse_assets", args => engine.world.call(identity, "browseAssets", args)));
   registerTool("search_assets", {
     description: "Search visible Foundry Data folders recursively by case-insensitive image filename. Pass nextCursor with the same query and folder to continue, even if a page has no matches.",
     inputSchema: z.object({ folder: folder.optional(), query: z.string().trim().min(1).max(200), cursor: cursor.optional(), limit }),
     outputSchema: withError(z.object({ entries: z.array(image), nextCursor: cursor.nullable() })), annotations: readOnly
-  }, wrap(args => engine.world.call(identity, "searchAssets", args)));
+  }, wrap("search_assets", args => engine.world.call(identity, "searchAssets", args)));
   registerTool("start_asset_upload", {
     description: "Create a private single-use HTTPS link and give it to the user to select up to 20 images. Uploads go under assets/mcp-managed. Track each file with request_status.",
     inputSchema: z.object({ destinationFolder: assetPath, requestId }),
     outputSchema: withError(outcomeSchema.extend({ uploadUrl: z.string().optional(), expiresAt: z.string().optional() })),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
-  }, wrap(args => assets.startUpload(identity, args.destinationFolder, args.requestId, origin)));
+  }, wrap("start_asset_upload", args => assets.startUpload(identity, args.destinationFolder, args.requestId, origin)));
   const assetMove = z.object({ sourcePath: assetPath, destinationFolder: assetPath });
   registerTool("preview_asset_move", {
     description: "Check a managed image move for world references and destination collisions. Show the preview and get user confirmation before moving. Requires a GM.",
@@ -215,7 +212,7 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
       confirmation: z.string().optional(),
       references: z.array(z.object({ uuid, name: z.string(), documentName: z.string() }))
     })), annotations: readOnly
-  }, wrap(async args => {
+  }, wrap("preview_asset_move", async args => {
     const { fingerprint, ...preview } = await assets.previewMove(identity, args.sourcePath, args.destinationFolder);
     return preview;
   }));
@@ -223,11 +220,11 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
     description: "Move a managed image after user confirmation. Use a current preview and a new request ID. Requires a GM.",
     inputSchema: assetMove.extend({ confirmation: z.string().regex(/^\d{13}\.[a-f0-9]{64}$/), requestId }),
     outputSchema: outcome, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
-  }, wrap(args => assets.move(identity, args.sourcePath, args.destinationFolder, args.confirmation, args.requestId)));
+  }, wrap("move_asset", args => assets.move(identity, args.sourcePath, args.destinationFolder, args.confirmation, args.requestId)));
   registerTool("preview_delete", { description: "List the exact records affected by deletion. Show the preview to the user and get confirmation before deleting.", inputSchema: z.object({ uuid }),
     outputSchema: withError(z.object({ worldId: z.string(), target: recordRef, affected: z.array(recordRef), confirmation: z.string() })),
-    annotations: { readOnlyHint: true } }, wrap(args => engine.preview(identity, args.uuid)));
-  registerTool("request_status", { description: "Retrieve the per-operation result for an earlier document, asset, or macro request, including confirmed, unknown, rejected, and not-run steps.", inputSchema: z.object({ requestId }), outputSchema: outcome, annotations: { readOnlyHint: true } }, wrap(async args => await assets.status(identity, args.requestId) ?? engine.requestStatus(identity, args.requestId)));
+    annotations: { readOnlyHint: true } }, wrap("preview_delete", args => engine.preview(identity, args.uuid)));
+  registerTool("request_status", { description: "Retrieve the per-operation result for an earlier document, asset, or macro request, including confirmed, unknown, rejected, and not-run steps.", inputSchema: z.object({ requestId }), outputSchema: outcome, annotations: { readOnlyHint: true } }, wrap("request_status", async args => await assets.status(identity, args.requestId) ?? engine.requestStatus(identity, args.requestId)));
   registerTool("run_macro", {
     description: "Run a GM-approved world script macro by UUID as the connected full Gamemaster. Pass custom named JSON arguments. Scripts may change world data. Use request_status to check an interrupted run before considering a new request ID.",
     inputSchema: z.object({
@@ -236,13 +233,12 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
         .refine(value => Buffer.byteLength(JSON.stringify(value)) <= 16384, "Macro arguments must total at most 16 KiB.").optional()
     }),
     outputSchema: outcome, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
-  }, wrap(args => engine.runMacro(identity, args.requestId, args.macroUuid, args.args ?? {})));
-  const names = { create: "create_record", patch: "patch_record", delete: "delete_record", reorder: "reorder_journal_pages", assign_spell: "assign_spell", prepare_spell: "prepare_spell" } as const;
-  for (const operation of Object.keys(names) as (keyof typeof names)[]) {
+  }, wrap("run_macro", args => engine.runMacro(identity, args.requestId, args.macroUuid, args.args ?? {})));
+  for (const operation of Object.keys(mutationTools) as (keyof typeof mutationTools)[]) {
     const inputSchema = entry[operation].extend({ requestId });
-    registerTool(names[operation], { description: descriptions[operation] + failureDescriptions,
+    registerTool(mutationTools[operation], { description: descriptions[operation] + failureDescriptions,
       inputSchema, outputSchema: outcome, annotations: { readOnlyHint: false, destructiveHint: operation !== "create", idempotentHint: true }
-    }, wrap<z.infer<typeof inputSchema>>(({ requestId, ...input }) => engine.mutate(identity, requestId, [{ operation, input }])));
+    }, wrap<z.infer<typeof inputSchema>>(mutationTools[operation], ({ requestId, ...input }) => engine.mutate(identity, requestId, [{ operation, input }])));
   }
   const batchEntry = z.discriminatedUnion("operation", [
     z.object({ operation: z.literal("create"), input: entry.create }),
@@ -256,6 +252,6 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
     description: "Apply independent writes in order. Stops at the first failed or unresolved operation and returns the status of every step." + failureDescriptions,
     inputSchema: z.object({ requestId, steps: z.array(batchEntry).min(1).max(20) }), outputSchema: outcome,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
-  }, wrap(args => engine.mutate(identity, args.requestId, args.steps)));
+  }, wrap("write_batch", args => engine.mutate(identity, args.requestId, args.steps)));
   return server;
 }
