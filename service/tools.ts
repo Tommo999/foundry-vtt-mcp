@@ -11,6 +11,8 @@ import { isToolName, loadToolPolicy, toolAllowedByPolicy, toolRegistry, type Too
 
 const uuid = z.string().min(3).max(300);
 const requestId = z.string().min(8).max(128).regex(/^[a-zA-Z0-9._:-]+$/).describe("A new client-generated ID, reused only to recover this exact request.");
+const sourceRequestId = z.string().min(8).max(128).regex(/^[a-zA-Z0-9._:-]+$/).describe("The request ID of an earlier world operation to inspect or undo.");
+const sealedConfirmation = z.string().regex(/^[0-9a-f]{64}$/).describe("Sealed confirmation from a fresh preview_undo result.");
 const revision = z.string().regex(/^[0-9a-f]{16}$/).describe("Revision from a fresh record read.");
 const family = z.enum(["journal", "journal_page", "folder", "actor", "item", "spell", "macro", "scene", "token", "placeable"]);
 const fields = z.record(z.string(), z.json());
@@ -41,6 +43,7 @@ const descriptions = {
 };
 
 const failureDescriptions = " Recoverable errors include WORLD_UNAVAILABLE, NOT_FOUND, FORBIDDEN, STALE, RECEIPT_MISSING, and REQUEST_ID_REUSED. Inspect request_status to recover a write after a disconnect.";
+const undoFailureDescriptions = failureDescriptions + " Undo errors also include UNDO_UNSUPPORTED, UNDO_INCOMPLETE, UNDO_AMBIGUOUS, UNDO_DIVERGENT, UNDO_DEPENDENCIES, and UNDO_VERIFICATION_MISSING.";
 const errorSchema = z.object({ code: z.string(), message: z.string() });
 const withError = (result: z.ZodType) => z.object({ result: result.optional(), error: errorSchema.optional() });
 const recordRef = z.object({
@@ -64,6 +67,19 @@ const outcomeSchema = z.object({
   }))
 });
 const outcome = withError(outcomeSchema);
+const undoTarget = z.object({
+  worldId: z.string(), uuid: z.string().min(1).max(1024), id: z.string(), name: z.string(),
+  documentName: z.string(), parentUuid: z.string().min(1).max(1024).nullable()
+});
+const undoOperation = z.object({
+  operation: z.enum(["patch", "delete"]), sourceAction: z.enum(["update", "create"]),
+  targetUuid: z.string().min(1).max(1024), target: undoTarget, fields: z.array(z.string())
+});
+const undoPreview = withError(z.object({
+  worldId: z.string(), sourceRequestId: z.string(), undoable: z.boolean(),
+  targets: z.array(undoTarget), operations: z.array(undoOperation),
+  reasons: z.array(z.object({ code: z.string(), message: z.string() })), confirmation: sealedConfirmation.optional()
+}));
 const connection = withError(z.object({
   available: z.boolean(), worldId: z.string(), userId: z.string(), worldName: z.string().optional(),
   userName: z.string().optional(), gm: z.boolean().optional(), fullGm: z.boolean().optional(), coreVersion: z.string().optional(),
@@ -97,6 +113,7 @@ const mutationTools = {
   create: "create_record", patch: "patch_record", delete: "delete_record",
   reorder: "reorder_journal_pages", assign_spell: "assign_spell", prepare_spell: "prepare_spell"
 } as const satisfies Record<string, ToolName>;
+const undoOperationTools = { patch: "patch_record", delete: "delete_record" } as const satisfies Record<"patch" | "delete", ToolName>;
 
 function toolAllowed(name: ToolName, access?: ProfileAccess): boolean {
   if (!access) return true;
@@ -224,6 +241,11 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
   registerTool("preview_delete", { description: "List the exact records affected by deletion. Show the preview to the user and get confirmation before deleting.", inputSchema: z.object({ uuid }),
     outputSchema: withError(z.object({ worldId: z.string(), target: recordRef, affected: z.array(recordRef), confirmation: z.string() })),
     annotations: { readOnlyHint: true } }, wrap("preview_delete", args => engine.preview(identity, args.uuid)));
+  registerTool("preview_undo", {
+    description: "Inspect a completed write request for record-level undo operations and reasons it cannot be undone. Returns a sealed confirmation only when the changes can be restored now. Confirmed field updates and creation of a childless unchanged record are undoable; deletions, macro runs, executed operations, undo requests, divergent records, and ambiguous targets are not. Show the preview to the user and get confirmation before calling undo_change_set.",
+    inputSchema: z.object({ sourceRequestId }),
+    outputSchema: undoPreview, annotations: { readOnlyHint: true, openWorldHint: false }
+  }, wrap("preview_undo", args => engine.previewUndo(identity, args.sourceRequestId)));
   registerTool("request_status", { description: "Retrieve the per-operation result for an earlier document, asset, or macro request, including confirmed, unknown, rejected, and not-run steps.", inputSchema: z.object({ requestId }), outputSchema: outcome, annotations: { readOnlyHint: true } }, wrap("request_status", async args => await assets.status(identity, args.requestId) ?? engine.requestStatus(identity, args.requestId)));
   registerTool("run_macro", {
     description: "Run a GM-approved world script macro by UUID as the connected full Gamemaster. Pass custom named JSON arguments. Scripts may change world data. Use request_status to check an interrupted run before considering a new request ID.",
@@ -253,5 +275,21 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
     inputSchema: z.object({ requestId, steps: z.array(batchEntry).min(1).max(20) }), outputSchema: outcome,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
   }, wrap("write_batch", args => engine.mutate(identity, args.requestId, args.steps)));
+  registerTool("undo_change_set", {
+    description: "Undo a completed write request by restoring recorded field values or deleting a record it created, after user confirmation. Requires the sealed confirmation from a fresh preview_undo result and a new request ID. Each inverse patch or delete also requires permission and current authorization for patch_record or delete_record. Reuse the same request ID only to recover this exact undo." + undoFailureDescriptions,
+    inputSchema: z.object({ sourceRequestId, confirmation: sealedConfirmation, requestId }),
+    outputSchema: outcome, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true }
+  }, wrap("undo_change_set", args => engine.undo(identity, args.sourceRequestId, args.requestId, args.confirmation, async operations => {
+    const required = operations.map(operation => ({ operation, tool: undoOperationTools[operation.operation] }));
+    for (const { tool } of required) {
+      if (!available(tool)) throw new WorldError("FORBIDDEN", `Undo operations require the ${tool} tool for this connection.`);
+    }
+    for (const { operation, tool } of required) {
+      await profile?.authorize({
+        tool, sourceRequestId: args.sourceRequestId, operation: operation.operation,
+        targetUuid: operation.targetUuid, fields: [...operation.fields]
+      });
+    }
+  })));
   return server;
 }

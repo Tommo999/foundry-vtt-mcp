@@ -8,7 +8,7 @@ Foundry VTT MCP connects an AI assistant to your existing Pathfinder 2e world in
 - Organize journals, pages, and folders. Prepare scenes with tokens, lights, and other supported objects.
 - Assign PF2e spells to compatible spellcasting entries and prepare them in specific slots.
 - Browse, search, and view artwork. With shared storage and HTTPS configured, upload batches of images and move managed files.
-- Preview deletions and image moves, check the outcome of interrupted requests, and review confirmed changes in the GM Change Log.
+- Preview deletions and image moves, undo recent record changes after a confirmed preview, check the outcome of interrupted requests, and review confirmed changes in the GM Change Log.
 - Run reviewed Foundry script macros as a full Gamemaster, using the arguments the macro expects.
 
 ## Installation
@@ -69,7 +69,11 @@ Image uploads require HTTPS and shared managed storage. Image moves require shar
 | Tool | What it does | Example prompt |
 | --- | --- | --- |
 | `write_batch` | Runs up to 20 supported record changes in order and stops at the first failed or unresolved step. | “Create three separate journals named Rumours, Patrols, and Contacts in one batch.” |
+| `preview_undo` | Shows the inverse record changes for an earlier request and returns a sealed confirmation when the undo can run now. | “Preview undoing the edits from request `patch-mara-01`.” |
+| `undo_change_set` | Applies a previewed undo after confirmation, using a new request ID. | “I reviewed the undo preview. Restore those records now.” |
 | `request_status` | Reports the outcome of each step or file in an earlier request. | “The portrait upload was interrupted. Which files succeeded in request `upload-portraits-01`?” |
+
+Undo restores only the changes recorded by one completed request for the same world and account. It can restore updated field values or delete a record that the request created when the record is still unchanged and has no children or dependencies. Record deletions, macro runs, executed operations, and other undo requests cannot be undone. A record edited outside the request, a missing record, or a changed permission blocks the undo. Each inverse patch or delete runs as the connected Foundry account and requires the matching `patch_record` or `delete_record` tool, connection profile, and any current managed authorization. The sealed confirmation comes from a fresh preview, so changes after the preview require a new preview before retrying. Reuse the same undo request ID only to recover that exact undo after a disconnect.
 
 ## Contributions
 

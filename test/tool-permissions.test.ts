@@ -15,11 +15,12 @@ const identity: Identity = { worldId: "world", userId: "user" };
 const allTools = [
   "world_status", "search_records", "read_record",
   "view_asset", "browse_assets", "search_assets", "start_asset_upload", "preview_asset_move", "move_asset",
-  "preview_delete", "request_status", "run_macro",
-  "create_record", "patch_record", "delete_record", "reorder_journal_pages", "assign_spell", "prepare_spell", "write_batch"
+  "preview_delete", "preview_undo", "request_status", "run_macro",
+  "create_record", "patch_record", "delete_record", "reorder_journal_pages", "assign_spell", "prepare_spell", "write_batch",
+  "undo_change_set"
 ];
 const assetTools = ["view_asset", "browse_assets", "search_assets", "start_asset_upload", "preview_asset_move", "move_asset"];
-const readOnlyTools = ["world_status", "search_records", "read_record", "view_asset", "browse_assets", "search_assets", "preview_asset_move", "preview_delete", "request_status"];
+const readOnlyTools = ["world_status", "search_records", "read_record", "view_asset", "browse_assets", "search_assets", "preview_asset_move", "preview_delete", "preview_undo", "request_status"];
 const commonTools = allTools.filter(name => name !== "run_macro" && !assetTools.includes(name));
 const managedTools = allTools.filter(name => name !== "run_macro");
 
@@ -119,7 +120,7 @@ test("read-only preset restricts only the named world and user", async () => {
   try {
     const { tools } = await alice.client.listTools();
     assert.deepEqual(tools.map(tool => tool.name), readOnlyTools);
-    for (const name of ["create_record", "patch_record", "delete_record", "write_batch", "run_macro", "start_asset_upload", "move_asset"]) {
+    for (const name of ["create_record", "patch_record", "delete_record", "write_batch", "undo_change_set", "run_macro", "start_asset_upload", "move_asset"]) {
       assert.deepEqual(await alice.client.callTool({ name, arguments: {} }), notFound(name), name);
     }
     const status = await alice.client.callTool({ name: "world_status", arguments: {} });
@@ -256,7 +257,7 @@ test("managed profiles keep their restrictions when policy allows more tools", a
   const { profile } = spyProfile({ assets: false, player: true });
   const player = await openTools({ identity: { worldId: "world", userId: "player-grant" }, profile, policy: readOnly });
   try {
-    assert.deepEqual((await player.client.listTools()).tools.map(tool => tool.name), ["world_status", "search_records", "read_record", "preview_delete", "request_status"]);
+    assert.deepEqual((await player.client.listTools()).tools.map(tool => tool.name), ["world_status", "search_records", "read_record", "preview_delete", "preview_undo", "request_status"]);
   } finally { await player.close(); }
 });
 

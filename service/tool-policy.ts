@@ -13,6 +13,7 @@ export const toolRegistry = {
   preview_asset_move: { capability: "assets", readOnly: true },
   move_asset: { capability: "assets", readOnly: false },
   preview_delete: { capability: "common", readOnly: true },
+  preview_undo: { capability: "common", readOnly: true },
   request_status: { capability: "common", readOnly: true },
   run_macro: { capability: "local-only", readOnly: false },
   create_record: { capability: "common", readOnly: false },
@@ -21,7 +22,8 @@ export const toolRegistry = {
   reorder_journal_pages: { capability: "common", readOnly: false },
   assign_spell: { capability: "common", readOnly: false },
   prepare_spell: { capability: "common", readOnly: false },
-  write_batch: { capability: "common", readOnly: false }
+  write_batch: { capability: "common", readOnly: false },
+  undo_change_set: { capability: "common", readOnly: false }
 } as const satisfies Record<string, { capability: ToolCapability; readOnly: boolean }>;
 
 export type ToolName = keyof typeof toolRegistry;
