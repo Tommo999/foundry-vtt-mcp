@@ -4,6 +4,7 @@ import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod";
 import packageInfo from "../package.json" with { type: "json" };
 import { Assets } from "./assets.ts";
+import { searchCampaignKnowledge, type CampaignIndexOptions } from "./campaign-index.ts";
 import { Engine } from "./engine.ts";
 import { WorldError } from "./foundry.ts";
 import type { Identity } from "./storage.ts";
@@ -85,6 +86,28 @@ const connection = withError(z.object({
   userName: z.string().optional(), gm: z.boolean().optional(), fullGm: z.boolean().optional(), coreVersion: z.string().optional(),
   systemId: z.string().optional(), systemVersion: z.string().optional(), error: errorSchema.optional()
 }));
+const campaignQuery = z.string().trim().min(1).max(200)
+  .refine(value => /[\p{L}\p{N}\p{M}]/u.test(value), "The search query must contain at least one letter or number.")
+  .describe("Plain-text terms matched as literal words. Include at least one letter or number.");
+const campaignCoverage = z.object({
+  complete: z.boolean(),
+  reasons: z.array(z.enum(["search-call-limit", "read-limit", "content-char-limit", "content-truncated", "relationship-limit", "page-unreadable", "pagination-stalled"])),
+  indexedPages: z.number().int().nonnegative(), visiblePagesSeen: z.number().int().nonnegative(),
+  skippedPages: z.number().int().nonnegative(), searchCalls: z.number().int().nonnegative(),
+  readCalls: z.number().int().nonnegative(), contentChars: z.number().int().nonnegative(),
+  truncatedPages: z.number().int().nonnegative(), relationships: z.number().int().nonnegative(),
+  droppedRelationships: z.number().int().nonnegative()
+});
+const campaignSearch = withError(z.object({
+  worldId: z.string(), query: z.string(),
+  results: z.array(z.object({
+    journalUuid: z.string(), pageUuid: z.string(), name: z.string(), type: z.string().nullable(),
+    snippet: z.string(), truncated: z.boolean(),
+    relationships: z.array(z.object({ kind: z.literal("uuid-link"), journalUuid: z.string(), pageUuid: z.string(), name: z.string() }))
+  })),
+  totalMatches: z.number().int().nonnegative(), nextOffset: z.number().int().nonnegative().nullable(),
+  coverage: campaignCoverage
+}));
 
 function toolFailure(caught: unknown) {
   const error = caught instanceof WorldError ? { code: caught.code, message: caught.message } :
@@ -114,6 +137,10 @@ const mutationTools = {
   reorder: "reorder_journal_pages", assign_spell: "assign_spell", prepare_spell: "prepare_spell"
 } as const satisfies Record<string, ToolName>;
 const undoOperationTools = { patch: "patch_record", delete: "delete_record" } as const satisfies Record<"patch" | "delete", ToolName>;
+const toolDependencies: Partial<Record<ToolName, readonly ToolName[]>> = {
+  search_campaign: ["search_records", "read_record"]
+};
+const delegatedCampaignReadLimit = 25;
 
 function toolAllowed(name: ToolName, access?: ProfileAccess): boolean {
   if (!access) return true;
@@ -148,7 +175,9 @@ function assertBatchAllowed(args: unknown, available: (name: ToolName) => boolea
 
 export function buildTools(engine: Engine, identity: Identity, assets = new Assets(engine), origin?: string, profile?: Profile, policy?: ToolPolicy) {
   const activePolicy = policy ?? loadToolPolicy();
-  const available = (name: ToolName) => toolAllowed(name, profile) && toolAllowedByPolicy(activePolicy, identity, name);
+  const available = (name: ToolName) =>
+    toolAllowed(name, profile) && toolAllowedByPolicy(activePolicy, identity, name) &&
+    (toolDependencies[name] ?? []).every(dependency => toolAllowed(dependency, profile) && toolAllowedByPolicy(activePolicy, identity, dependency));
   const enter = async (name: ToolName, args: unknown) => {
     if (!available(name)) throw new WorldError("FORBIDDEN", "This tool is not available for this connection.");
     if (name === "write_batch") assertBatchAllowed(args, available);
@@ -177,6 +206,12 @@ export function buildTools(engine: Engine, identity: Identity, assets = new Asse
   registerTool("read_record", { description: "Read a visible record and its visible children by Foundry UUID.", inputSchema: z.object({ uuid, tokenActor }),
     outputSchema: withError(recordRef.extend({ data: fields, children: z.array(recordRef), active: z.boolean().optional(), linked: z.boolean().optional(), sourceActorUuid: uuid.nullable().optional() })),
     annotations: { readOnlyHint: true } }, wrap("read_record", args => engine.world.call(identity, "read", args)));
+  registerTool("search_campaign", {
+    description: "Search readable journal pages visible to this Foundry user with a fresh in-memory full-text index. Returns plain-text snippets and explicit UUID links to other visible indexed pages. Searches world journal pages only, not compendiums or other record types. Requires search_records and read_record. Partial coverage is reported when a limit stops indexing.",
+    inputSchema: z.object({ query: campaignQuery, offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(100).optional() }),
+    outputSchema: campaignSearch, annotations: { readOnlyHint: true, openWorldHint: false }
+  }, wrap("search_campaign", args => searchCampaignKnowledge(engine.world, identity, args,
+    profile?.player ? { maxPageReads: delegatedCampaignReadLimit } : undefined)));
   registerTool("view_asset", {
     description: "Open an existing PNG, JPEG, GIF, or WebP image in Foundry Data for visual inspection. Use a relative path from a Foundry record or the File Picker. Requires file-browsing permission. Maximum 4 MiB.",
     inputSchema: z.object({ path: z.string().min(1).max(1024) }),

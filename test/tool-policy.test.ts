@@ -12,7 +12,7 @@ import { buildTools, profileToolAllowed } from "../service/tools.ts";
 
 const identity = { worldId: "world", userId: "user" };
 const localTools = [
-  "world_status", "search_records", "read_record",
+  "world_status", "search_records", "read_record", "search_campaign",
   "view_asset", "browse_assets", "search_assets", "start_asset_upload", "preview_asset_move", "move_asset",
   "preview_delete", "preview_undo", "request_status", "run_macro",
   "create_record", "patch_record", "delete_record", "reorder_journal_pages", "assign_spell", "prepare_spell", "write_batch",

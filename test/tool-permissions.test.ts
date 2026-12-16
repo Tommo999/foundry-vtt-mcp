@@ -13,14 +13,14 @@ import { loadToolPolicy, parseToolPolicy, ToolPolicyConfigError, type ToolPolicy
 
 const identity: Identity = { worldId: "world", userId: "user" };
 const allTools = [
-  "world_status", "search_records", "read_record",
+  "world_status", "search_records", "read_record", "search_campaign",
   "view_asset", "browse_assets", "search_assets", "start_asset_upload", "preview_asset_move", "move_asset",
   "preview_delete", "preview_undo", "request_status", "run_macro",
   "create_record", "patch_record", "delete_record", "reorder_journal_pages", "assign_spell", "prepare_spell", "write_batch",
   "undo_change_set"
 ];
 const assetTools = ["view_asset", "browse_assets", "search_assets", "start_asset_upload", "preview_asset_move", "move_asset"];
-const readOnlyTools = ["world_status", "search_records", "read_record", "view_asset", "browse_assets", "search_assets", "preview_asset_move", "preview_delete", "preview_undo", "request_status"];
+const readOnlyTools = ["world_status", "search_records", "read_record", "search_campaign", "view_asset", "browse_assets", "search_assets", "preview_asset_move", "preview_delete", "preview_undo", "request_status"];
 const commonTools = allTools.filter(name => name !== "run_macro" && !assetTools.includes(name));
 const managedTools = allTools.filter(name => name !== "run_macro");
 
@@ -165,6 +165,30 @@ test("explicit allowlists control discovery and reject denied invocations before
   } finally { await macroAllowed.close(); }
 });
 
+test("search_campaign is available only when search_records and read_record are also permitted", async () => {
+  const scenarios = [
+    { tools: ["world_status", "search_campaign"], expected: ["world_status"] },
+    { tools: ["world_status", "search_campaign", "search_records"], expected: ["world_status", "search_records"] },
+    { tools: ["world_status", "search_campaign", "read_record"], expected: ["world_status", "read_record"] },
+    { tools: ["world_status", "search_records", "read_record"], expected: ["world_status", "search_records", "read_record"] },
+    { tools: ["world_status", "search_campaign", "search_records", "read_record"], expected: ["world_status", "search_records", "read_record", "search_campaign"] }
+  ];
+  for (const scenario of scenarios) {
+    const policy = rulePolicy([{ worldId: "world", userId: "alice", tools: scenario.tools }]);
+    const { profile, authorized } = spyProfile({ assets: false, player: false });
+    const connected = await openTools({ identity: { worldId: "world", userId: "alice" }, profile, policy });
+    try {
+      const names = (await connected.client.listTools()).tools.map(tool => tool.name);
+      assert.deepEqual(names, scenario.expected, JSON.stringify(scenario.tools));
+      if (!scenario.expected.includes("search_campaign")) {
+        assert.deepEqual(await connected.client.callTool({ name: "search_campaign", arguments: { query: "dragon" } }), notFound("search_campaign"));
+      }
+      assert.deepEqual(connected.world.methods, []);
+      assert.deepEqual(authorized, []);
+    } finally { await connected.close(); }
+  }
+});
+
 test("write_batch requires permission for every nested operation before writing", async () => {
   const policy = rulePolicy([{ worldId: "world", userId: "alice", tools: ["world_status", "write_batch", "create_record"] }]);
   const { profile, authorized } = spyProfile({ assets: false, player: false });
@@ -257,7 +281,7 @@ test("managed profiles keep their restrictions when policy allows more tools", a
   const { profile } = spyProfile({ assets: false, player: true });
   const player = await openTools({ identity: { worldId: "world", userId: "player-grant" }, profile, policy: readOnly });
   try {
-    assert.deepEqual((await player.client.listTools()).tools.map(tool => tool.name), ["world_status", "search_records", "read_record", "preview_delete", "preview_undo", "request_status"]);
+    assert.deepEqual((await player.client.listTools()).tools.map(tool => tool.name), ["world_status", "search_records", "read_record", "search_campaign", "preview_delete", "preview_undo", "request_status"]);
   } finally { await player.close(); }
 });
 

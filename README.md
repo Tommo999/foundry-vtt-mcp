@@ -5,6 +5,7 @@
 Foundry VTT MCP connects an AI assistant to your existing Pathfinder 2e world in Foundry Virtual Tabletop. MCP stands for Model Context Protocol, the way the assistant discovers and uses the project’s tools. The service uses a dedicated Foundry account, and its permissions determine what the assistant can see and change.
 
 - Find or create NPCs, write their backstories, and equip them from the world or a visible compendium.
+- Search readable campaign journal pages for clues, names, and links to other visible pages.
 - Organize journals, pages, and folders. Prepare scenes with tokens, lights, and other supported objects.
 - Assign PF2e spells to compatible spellcasting entries and prepare them in specific slots.
 - Browse, search, and view artwork. With shared storage and HTTPS configured, upload batches of images and move managed files.
@@ -29,7 +30,7 @@ The second command verifies the Foundry connection and prints the URL and author
 
 [Full installation instructions](quickstart/README.md) · [Troubleshooting, HTTPS, and shared artwork storage](docs/operations.md)
 
-For optional remote connections approved from inside Foundry, see the [Managed MCP access guide](docs/managed-access.md).
+For optional remote connections approved from inside Foundry, see the [Managed MCP access guide](docs/managed-access.md). Each approved grant is independent and follows its own connection profile and tool policy.
 
 ## Tools
 
@@ -42,6 +43,7 @@ These are the prompts you can type into a connected AI assistant. For a task tha
 | `world_status` | Checks the connection and identifies the active world, system, and account. | “Which Foundry world and account am I connected to?” |
 | `search_records` | Finds visible world records and can search supported compendiums. | “Find a guard NPC in the world or a visible compendium.” |
 | `read_record` | Reads a specific record and its visible children, such as an actor’s owned items. | “Open Ralph’s actor sheet and list his equipment.” |
+| `search_campaign` | Searches readable journal pages visible to the connected account and returns matching pages with plain-text snippets and links to other visible pages. | “Search the campaign journals for the red dragon.” |
 | `create_record` | Creates a record or copies a supported source, such as an item from a compendium. | “Create an NPC named Mara, a gatehouse guard with a short backstory.” |
 | `patch_record` | Updates selected fields on an existing record. | “Update Mara’s backstory to mention her years on the river patrol.” |
 | `preview_delete` | Shows the record and any children or dependencies affected by deletion. | “Show me what would be removed if I deleted the Old Watch journal.” |
@@ -50,6 +52,8 @@ These are the prompts you can type into a connected AI assistant. For a task tha
 | `assign_spell` | Adds a spell to a compatible PF2e spellcasting entry. | “Assign Heal from the compendium to Mira’s divine spellcasting entry.” |
 | `prepare_spell` | Prepares an assigned spell in a specific PF2e slot. | “Prepare Heal in Mira’s first rank-1 spell slot.” |
 | `run_macro` | Runs a world script macro approved by a full Gamemaster. | “Run the approved Link NPC Strike macro to link Donny’s sword Strike to the sword in his inventory.” |
+
+`search_campaign` builds a fresh in-memory index of journal pages visible to the connected account, runs one search, and stores nothing between calls. It searches world journal pages only, not compendiums, actors, items, scenes, or other record types. Queries are trimmed, must contain at least one letter or number, and can be up to 200 characters. Results default to 20 per page and accept up to 100. Indexing is bounded: local and managed GM connections read up to 500 pages per call, while delegated player sessions read up to 25. When a limit or truncation stops indexing, results still include available matches and set `coverage.complete` to `false` with the reason. The tool is read-only and included in the read-only preset, and it is available only when the connection also permits `search_records` and `read_record`.
 
 ### Artwork
 
@@ -73,7 +77,7 @@ Image uploads require HTTPS and shared managed storage. Image moves require shar
 | `undo_change_set` | Applies a previewed undo after confirmation, using a new request ID. | “I reviewed the undo preview. Restore those records now.” |
 | `request_status` | Reports the outcome of each step or file in an earlier request. | “The portrait upload was interrupted. Which files succeeded in request `upload-portraits-01`?” |
 
-Undo restores only the changes recorded by one completed request for the same world and account. It can restore updated field values or delete a record that the request created when the record is still unchanged and has no children or dependencies. Record deletions, macro runs, executed operations, and other undo requests cannot be undone. A record edited outside the request, a missing record, or a changed permission blocks the undo. Each inverse patch or delete runs as the connected Foundry account and requires the matching `patch_record` or `delete_record` tool, connection profile, and any current managed authorization. The sealed confirmation comes from a fresh preview, so changes after the preview require a new preview before retrying. Reuse the same undo request ID only to recover that exact undo after a disconnect.
+Undo restores only the changes recorded by one completed request for the same world and account. It can restore updated field values or delete a record that the request created when the record is still unchanged and has no children or dependencies. Record deletions, macro runs, executed operations, and other undo requests cannot be undone. A record edited outside the request, a missing record, or a changed permission blocks the undo. Both `preview_undo` and `undo_change_set` must be permitted for the connection; `preview_undo` is read-only, so the read-only preset includes it, while `undo_change_set` requires an explicit allowlist. Each inverse patch or delete runs as the connected Foundry account and requires the matching `patch_record` or `delete_record` tool, connection profile, and any current managed authorization. The sealed confirmation comes from a fresh preview, so changes after the preview require a new preview before retrying. Reuse the same undo request ID only to recover that exact undo after a disconnect. A partial undo has no resume: reusing its request ID only recovers the recorded outcome and does not run its remaining steps, so review the affected records before continuing.
 
 ## Contributions
 

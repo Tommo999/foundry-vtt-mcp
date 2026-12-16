@@ -6,6 +6,7 @@ export const toolRegistry = {
   world_status: { capability: "common", readOnly: true },
   search_records: { capability: "common", readOnly: true },
   read_record: { capability: "common", readOnly: true },
+  search_campaign: { capability: "common", readOnly: true },
   view_asset: { capability: "assets", readOnly: true },
   browse_assets: { capability: "assets", readOnly: true },
   search_assets: { capability: "assets", readOnly: true },
