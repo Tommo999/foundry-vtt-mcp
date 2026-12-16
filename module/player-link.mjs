@@ -1,3 +1,5 @@
+import { playerRoute } from "./command-contract.mjs";
+
 export const PLAYER_LINK_KEY = "foundry-mcp.player-link-token";
 
 // A page owns at most one link, including while a long poll is outstanding.
@@ -37,6 +39,7 @@ export function createPlayerLink({ baseUrl, token, fetch, execute, storage, sign
           const mismatch = playerId !== (typeof userId === "function" ? userId() : userId);
           try {
             if (mismatch) payload = { id, error: { code: "FORBIDDEN", message: "Player link belongs to a different Foundry user." } };
+            else if (playerRoute(method) !== "player") payload = { id, error: { code: "FORBIDDEN", message: "This operation is unavailable for player links." } };
             else {
               const result = await execute(method, args);
               payload = result?.error ? { id, error: result.error } :

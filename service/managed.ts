@@ -3,11 +3,12 @@ import { createServer as createHttpsServer } from "node:https";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { playerRoute } from "../module/command-contract.mjs";
 import { Assets } from "./assets.ts";
 import { handleUpload, isUploadPath } from "./asset-upload.ts";
 import { MANAGED, managedPath } from "./asset-files.ts";
 import { Engine } from "./engine.ts";
-import { Foundry, identitySchema, WorldError, type Config, type World } from "./foundry.ts";
+import { Foundry, identitySchema, WorldError, type Config, type World, type WorldMethod } from "./foundry.ts";
 import { managedOAuth } from "./managed-oauth.ts";
 import { approvalAllowed, playerRoleEligible, ManagedStore, type Grant } from "./managed-storage.ts";
 import { PlayerLink } from "./player-link.ts";
@@ -21,10 +22,6 @@ const loopback = new Set(["127.0.0.1", "::1"]);
 const unavailable = () => new WorldError("WORLD_UNAVAILABLE", "Managed Foundry access is unavailable.");
 const forbidden = () => new WorldError("FORBIDDEN", "The managed connection is no longer authorized.");
 
-const deniedPlayerMethods = new Set(["run_macro", "macroPlan", "macroRun", "macroReceipt", "browseAssets", "searchAssets", "viewAsset", "assetAuthority", "assetReferences", "auditList"]);
-export function playerRoute(method: string): "deny" | "executor" | "player" {
-  return method === "provision" ? "executor" : !deniedPlayerMethods.has(method) && ["status", "search", "read", "plan", "commit", "receipt", "recover"].includes(method) ? "player" : "deny";
-}
 export function playerIdentities(worldId: string, account: Identity, grants: Grant[]) {
   return worldId === account.worldId ? [...new Set([account.userId, ...grants.filter(g => g.state === "active" && g.worldId === worldId && g.access === "player" && g.playerId).map(g => g.playerId!)])] : [];
 }
@@ -200,7 +197,7 @@ export function startManaged(legacy: Config, legacyEngine: Engine) {
     auditGm: id => foundry.auditGm(id),
     worlds: () => foundry.worlds(),
     identities: id => playerIdentities(id, account, store.active()),
-    async call<T>(identity: Identity, method: string, args: unknown = {}) {
+    async call<T>(identity: Identity, method: WorldMethod, args: unknown = {}) {
       if (identity.userId === account.userId && ["provision", "auditPublish"].includes(method)) {
         await authority();
         return foundry.call<T>(account, method, method === "provision" ? playerProvisionArgs(args, account, store.active()) : args);

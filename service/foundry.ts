@@ -2,7 +2,10 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import * as z from "zod";
+import type { WorldMethod } from "../module/command-contract.mjs";
 import { stateDirectory, type Identity } from "./storage.ts";
+
+export type { WorldMethod };
 
 export const identitySchema = z.object({
   worldId: z.string().regex(/^[a-z0-9_-]+$/i), userId: z.string().regex(/^[a-z0-9]{16}$/i),
@@ -74,7 +77,7 @@ class Session {
     this.#worldReadyTimeout = worldReadyTimeout;
   }
 
-  async call<T>(browser: Browser, method: string, args: unknown): Promise<T> {
+  async call<T>(browser: Browser, method: WorldMethod, args: unknown): Promise<T> {
     const page = await this.#open(browser);
     let deadline: NodeJS.Timeout | undefined;
     try {
@@ -188,7 +191,7 @@ class Session {
 }
 
 export interface World {
-  call<T>(identity: Identity, method: string, args?: unknown): Promise<T>;
+  call<T>(identity: Identity, method: WorldMethod, args?: unknown): Promise<T>;
   auditGm(worldId: string): Identity | undefined;
   worlds(): string[];
   identities(worldId: string): string[];
@@ -214,7 +217,7 @@ export class Foundry implements World {
   worlds() { return [...new Set(this.#config.identities.map(identity => identity.worldId))]; }
   identities(worldId: string) { return this.#config.identities.filter(identity => identity.worldId === worldId).map(identity => identity.userId); }
 
-  async call<T>(identity: Identity, method: string, args: unknown = {}): Promise<T> {
+  async call<T>(identity: Identity, method: WorldMethod, args: unknown = {}): Promise<T> {
     const key = identityKey(identity);
     const configured = this.#config.identities.find(profile => identityKey(profile) === key);
     if (!configured) throw new WorldError("WORLD_UNAVAILABLE", "This Foundry identity has no managed session.");

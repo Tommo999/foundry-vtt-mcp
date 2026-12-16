@@ -4,9 +4,10 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "allowImportingTsExtensions": true,
+    "allowJs": true,
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["service/*.ts", "scripts/foundry-client.ts", "scripts/verify-assets.ts", "scripts/verify-journal-filing.ts", "scripts/verify-macros.ts"]
+  "include": ["service/*.ts", "scripts/foundry-client.ts", "scripts/verify-assets.ts", "scripts/verify-journal-filing.ts", "scripts/verify-macros.ts", "module/command-contract.mjs"]
 }

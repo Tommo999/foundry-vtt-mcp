@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createPlayerLink, PLAYER_LINK_KEY } from "../module/player-link.mjs";
+import { MANAGED_METHODS, playerRoute, WORLD_METHODS } from "../module/command-contract.mjs";
 
 const response = (status, data) => ({ status, ok: status >= 200 && status < 300, json: async () => data });
 const storage = () => {
@@ -14,20 +15,68 @@ test("player link executes a request and posts its result", async () => {
   const calls = [], executed = [];
   const link = run({ execute: async (...args) => { executed.push(args); return { value: 42 }; },
     fetch: async (url, init) => { calls.push([url, init]); return calls.length === 1 ?
-      response(200, { id: "id1", method: "world:test", args: { a: 1 } }) : response(calls.length === 2 ? 200 : 401); } });
+      response(200, { id: "id1", method: "read", args: { a: 1 } }) : response(calls.length === 2 ? 200 : 401); } });
   await link.done;
-  assert.deepEqual(executed, [["world:test", { a: 1 }]]);
+  assert.deepEqual(executed, [["read", { a: 1 }]]);
   assert.equal(calls[0][0], "https://example.test/player-link/next");
   assert.equal(calls[1][0], "https://example.test/player-link/result");
   assert.deepEqual(JSON.parse(calls[1][1].body), { id: "id1", result: 42 });
   assert.equal(calls[0][1].headers.Authorization, "Bearer secret-token");
 });
 
+test("player link executes every player-routed method", async () => {
+  const players = ["status", "search", "read", "plan", "commit", "receipt", "recover"];
+  assert.deepEqual(WORLD_METHODS.filter(method => playerRoute(method) === "player").sort(), [...players].sort());
+  const executed = [];
+  let next = 0;
+  const link = run({ userId: "alice",
+    execute: async (method, args) => { executed.push([method, args]); return { value: method }; },
+    fetch: async url => {
+      if (url.endsWith("/next")) return next < players.length
+        ? response(200, { id: `job-${next}`, method: players[next], args: { index: next }, playerId: "alice" })
+        : response(401);
+      next++;
+      return response(200, { ok: true });
+    } });
+  await link.done;
+  assert.deepEqual(executed, players.map((method, index) => [method, { index }]));
+});
+
+test("player link denies every non-player job before execution", async () => {
+  const denied = [
+    ...WORLD_METHODS.filter(method => playerRoute(method) !== "player"),
+    ...MANAGED_METHODS,
+    "unknown", "world:test", "toString", "__proto__", "", null, undefined, { method: "read" }
+  ];
+  const posts = [];
+  let next = 0, executed = 0;
+  const link = run({ userId: "alice",
+    execute: async () => { executed++; return { value: "must not run" }; },
+    fetch: async (url, init) => {
+      if (url.endsWith("/next")) return next < denied.length
+        ? response(200, { id: `job-${next}`, method: denied[next], args: {}, playerId: "alice" })
+        : response(401);
+      assert.equal(url, "https://example.test/player-link/result");
+      posts.push(JSON.parse(init.body));
+      next++;
+      return response(200, { ok: true });
+    } });
+  await link.done;
+  assert.equal(executed, 0);
+  assert.equal(posts.length, denied.length);
+  posts.forEach((post, index) => {
+    assert.deepEqual(post, {
+      id: `job-${index}`,
+      error: { code: "FORBIDDEN", message: "This operation is unavailable for player links." }
+    });
+  });
+});
+
 test("execution errors are posted and polling continues", async () => {
   const calls = [];
   const link = run({ execute: async () => { throw Object.assign(new Error("denied"), { code: "DENIED" }); },
     fetch: async (url, init) => { calls.push([url, init]); return calls.length === 1 ?
-      response(200, { id: "x", method: "m", args: null }) : response(calls.length === 2 ? 200 : 401); } });
+      response(200, { id: "x", method: "read", args: null }) : response(calls.length === 2 ? 200 : 401); } });
   await link.done;
   assert.deepEqual(JSON.parse(calls[1][1].body), { id: "x", error: { code: "DENIED", message: "denied" } });
   assert.equal(calls.length, 3);
@@ -94,7 +143,7 @@ test("wrong player posts forbidden and stops", async () => {
 test("undefined execution result is posted as null", async () => {
   const calls = [];
   const link = run({ execute: async () => undefined, fetch: async (url, init) => {
-    calls.push([url, init]); return calls.length === 1 ? response(200, { id: "x" }) : response(calls.length === 2 ? 200 : 401);
+    calls.push([url, init]); return calls.length === 1 ? response(200, { id: "x", method: "read" }) : response(calls.length === 2 ? 200 : 401);
   } });
   await link.done;
   assert.deepEqual(JSON.parse(calls[1][1].body), { id: "x", result: null });

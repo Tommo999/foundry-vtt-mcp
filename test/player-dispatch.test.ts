@@ -3,7 +3,8 @@ import { strict as assert } from "node:assert";
 import { createServer } from "node:http";
 import { EventEmitter, once } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { playerRoute, playerLinkRoute, playerIdentities, playerProvisionArgs, visibleGrants, decisionAllowed, playerOrigins, completeBeforeProvision } from "../service/managed.ts";
+import { playerLinkRoute, playerIdentities, playerProvisionArgs, visibleGrants, decisionAllowed, playerOrigins, completeBeforeProvision } from "../service/managed.ts";
+import { playerRoute } from "../module/command-contract.mjs";
 import { profileToolAllowed } from "../service/tools.ts";
 import { Store } from "../service/storage.ts";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -21,7 +22,7 @@ const grant = (id: string, access: Grant["access"], playerId?: string, state: Gr
 test("player dispatch and tool profile fail closed for privileged methods", () => {
   for (const method of ["run_macro", "macroPlan", "macroRun", "macroReceipt", "browseAssets", "searchAssets", "viewAsset", "assetAuthority", "assetReferences", "auditList"]) assert.equal(playerRoute(method), "deny");
   assert.equal(playerRoute("provision"), "executor");
-  for (const method of ["auditPublish", "auditGm", "unknown"]) assert.equal(playerRoute(method), "deny");
+  for (const method of ["auditPublish", "auditGm", "managed:authority", "managed:take", "managed:membership", "managed:complete", "managed:unknown", "unknown", "toString", "__proto__", "", null, undefined, { method: "read" }]) assert.equal(playerRoute(method), "deny");
   for (const method of ["status", "search", "read", "plan", "commit", "receipt", "recover"]) assert.equal(playerRoute(method), "player");
   assert.equal(profileToolAllowed("run_macro", { assets: true, player: true }), false);
   assert.equal(profileToolAllowed("view_asset", { assets: true, player: true }), false);
