@@ -58,6 +58,7 @@ services:
       MCP_BIND_IP: "${MCP_BIND_IP:-127.0.0.1}"
       MCP_ALLOWED_HOSTS: "${MCP_ALLOWED_HOSTS:-localhost:18443,127.0.0.1:18443}"
       MCP_ALLOWED_ORIGINS: "${MCP_ALLOWED_ORIGINS:-}"
+      MCP_TOOL_POLICY: "${MCP_TOOL_POLICY:-}"
     volumes:
       - test-assets:/asset-store
       - type: bind
