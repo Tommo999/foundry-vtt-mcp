@@ -1,6 +1,6 @@
 {
   "name": "foundry-vtt-mcp",
-  "version": "0.4.0",
+  "version": "2.0.0",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -12,7 +12,7 @@
     "admin": "node service/admin.ts",
     "verify:journal-filing": "node scripts/verify-journal-filing.ts",
     "test": "node --test",
-    "check": "tsc --noEmit && node --check module/foundry-mcp.mjs && node --check module/world.mjs && node --check module/assets.mjs && node --check module/managed-access.mjs"
+    "check": "tsc --noEmit && node --check module/foundry-mcp.mjs && node --check module/world.mjs && node --check module/generic-adapter.mjs && node --check module/pf2e-adapter.mjs && node --check module/assets.mjs && node --check module/managed-access.mjs && node --check module/player-link.mjs && node --check module/command-contract.mjs && node --check module/image-format.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

@@ -4,6 +4,8 @@ import Provider, { errors, interactionPolicy, type Configuration } from "oidc-pr
 import type { Grant, ManagedStore } from "./managed-storage.ts";
 
 const scope = "mcp";
+const playerScope = "mcp:player";
+export const accessForScopes = (scopes: string[]): Grant["access"] => scopes.includes(playerScope) ? "player" : "full-gm";
 const approvalPage = "/authorize/approval";
 const resourceMetadata = "/.well-known/oauth-protected-resource/mcp";
 const oauthPaths = new Set([
@@ -64,11 +66,12 @@ export function managedOAuth({ endpoint, worldId, executorId, store, eligible, m
         useGrantedResource: () => true,
         getResourceServerInfo: (_ctx, indicator) => {
           if (indicator !== resource) throw new errors.InvalidTarget("Invalid MCP resource.");
-          return { scope, audience: resource, accessTokenFormat: "opaque", accessTokenTTL: 300 };
+          return { scope: `${scope} ${playerScope}`, audience: resource, accessTokenFormat: "opaque", accessTokenTTL: 300 };
         }
       }
     },
-    scopes: [scope, "openid", "offline_access"],
+    scopes: [scope, playerScope, "openid", "offline_access"],
+    clientDefaults: { scope: `${scope} openid offline_access` },
     responseTypes: ["code"],
     pkce: { required: () => true },
     ttl: { AccessToken: 300, AuthorizationCode: 60, Interaction: 600, Session: 600, Grant: 30 * 86400, RefreshToken: 30 * 86400 },
@@ -95,7 +98,8 @@ export function managedOAuth({ endpoint, worldId, executorId, store, eligible, m
     const transaction = store.transaction(details.uid);
     const grant = transaction ?? store.request({
       transaction: details.uid, clientId, worldId, executorId,
-      clientLabel: (client?.clientName || "MCP client").slice(0, 100)
+      clientLabel: (client?.clientName || "MCP client").slice(0, 100),
+      access: accessForScopes(typeof details.params.scope === "string" ? details.params.scope.split(" ") : [])
     });
     if (grant.clientId !== clientId) return send(response, 400, "Invalid authorization request.", "text/plain");
     if (grant.state === "pending") {
@@ -103,15 +107,15 @@ export function managedOAuth({ endpoint, worldId, executorId, store, eligible, m
         <meta http-equiv="refresh" content="3"><title>Foundry MCP Access</title>
         <h1>Approve in Foundry</h1><p>Open MCP Access in the Foundry world <strong>${escapeHtml(worldId)}</strong>
         and match this code before approving.</p><p><strong>${escapeHtml(grant.pairing)}</strong></p>
-        <p>Requested access is Full Gamemaster.</p></html>`, "text/html; charset=utf-8");
+        <p>${grant.access === "player" ? "This connection must be approved by the player in their own Foundry session and can only use that player's permissions." : "Requested access is Full Gamemaster."}</p></html>`, "text/html; charset=utf-8");
     }
     if (!await eligible(grant)) {
       await provider.interactionFinished(request, response, { error: "access_denied" }, { mergeWithLastSubmission: false });
       return;
     }
     const consent = new provider.Grant({ accountId: grant.id, clientId });
-    consent.addOIDCScope("openid offline_access mcp");
-    consent.addResourceScope(resource, scope);
+    consent.addOIDCScope("openid offline_access mcp mcp:player");
+    consent.addResourceScope(resource, grant.access === "player" ? playerScope : scope);
     const grantId = await consent.save();
     await provider.interactionFinished(request, response, {
       login: { accountId: grant.id, remember: false }, consent: { grantId }
@@ -123,7 +127,7 @@ export function managedOAuth({ endpoint, worldId, executorId, store, eligible, m
     async route(path: string, request: IncomingMessage, response: ServerResponse) {
       if (path === resourceMetadata || path === "/.well-known/oauth-protected-resource") {
         if (request.method !== "GET") send(response, 405, "{}");
-        else send(response, 200, JSON.stringify({ resource, authorization_servers: [origin], scopes_supported: [scope], bearer_methods_supported: ["header"] }));
+        else send(response, 200, JSON.stringify({ resource, authorization_servers: [origin], scopes_supported: [scope, playerScope], bearer_methods_supported: ["header"] }));
         return true;
       }
       const resuming = /^\/authorize\/[A-Za-z0-9_-]{20,80}$/.test(path);
@@ -157,9 +161,11 @@ export function managedOAuth({ endpoint, worldId, executorId, store, eligible, m
     },
     async authenticate(token: string) {
       const access = await provider.AccessToken.find(token);
-      if (!access?.accountId || access.aud !== resource || !access.scope?.split(" ").includes(scope)) return undefined;
+      if (!access?.accountId || access.aud !== resource) return undefined;
       const grant = store.get(access.accountId);
-      return grant && grant.clientId === access.clientId && await eligible(grant) ? grant : undefined;
+      const scopes = access.scope?.split(" ") ?? [];
+      return grant && scopes.includes(grant.access === "player" ? playerScope : scope) &&
+        accessForScopes(scopes) === grant.access && grant.clientId === access.clientId && await eligible(grant) ? grant : undefined;
     }
   };
 }

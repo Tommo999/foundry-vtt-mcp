@@ -7,7 +7,7 @@ import type { AssetJob } from "./assets.ts";
 export type Identity = { worldId: string; userId: string };
 export type Change = { field: string; before: unknown; after: unknown };
 export type RecordRef = { uuid: string; id: string; name: string; documentName: string; parentUuid: string | null; worldId: string; revision?: string };
-export type Result = { target: RecordRef; action: "create" | "update" | "delete" | "execute"; changes: Change[]; affected: RecordRef[]; verification?: "receipt"; approvalId?: string };
+export type Result = { target: RecordRef; action: "create" | "update" | "delete" | "execute"; changes: Change[]; affected: RecordRef[]; verification?: "receipt" | "state"; receiptMissing?: true; receiptUnavailable?: true; approvalId?: string };
 export type MacroOutcome = { value?: unknown; outputOmitted?: true };
 export type Plan = { steps: (Result & { uuid: string; data: unknown })[]; checks: { uuid: string; revision: string }[] };
 export type Audit = Result & Identity & { id: string; requestId: string; userName: string; at: string };

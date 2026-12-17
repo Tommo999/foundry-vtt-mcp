@@ -1,8 +1,14 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import * as z from "zod";
+import type { WorldMethod } from "../module/command-contract.mjs";
+import type { BrowserAdapter, BrowserConnection, BrowserSession } from "./browser.ts";
+import { PlaywrightBrowserAdapter } from "./playwright-browser.ts";
 import { stateDirectory, type Identity } from "./storage.ts";
+import { command, settle, WorldError, type Command, type CommandOutcome, type CommandTransport } from "./transport.ts";
+
+export type { WorldMethod };
+export { WorldError };
 
 export const identitySchema = z.object({
   worldId: z.string().regex(/^[a-z0-9_-]+$/i), userId: z.string().regex(/^[a-z0-9]{16}$/i),
@@ -18,15 +24,21 @@ type ConfiguredIdentity = z.infer<typeof identitySchema>;
 export type WorldStatus = Identity & {
   worldName: string; userName: string; gm: boolean; fullGm?: boolean; coreVersion: string; systemId: string; systemVersion: string;
 };
-export class WorldError extends Error {
-  code: string;
-  constructor(code: string, message: string) { super(message); this.code = code; }
-}
 
 const profileDir = process.env.BROWSER_DIRECTORY ?? join(stateDirectory, "profiles");
 export const configPath = join(stateDirectory, "identities.json");
-const worldReady = "globalThis.FoundryMcp !== undefined";
 const identityVariables = ["FOUNDRY_WORLD_ID", "FOUNDRY_USER_ID", "FOUNDRY_PASSWORD"] as const;
+const defaultReadyTimeout = 30000;
+const maxReadyTimeout = 300000;
+
+function configuredReadyTimeout(value = process.env.FOUNDRY_READY_TIMEOUT_MS) {
+  if (value === undefined || value.trim() === "") return defaultReadyTimeout;
+  const timeout = Number(value);
+  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > maxReadyTimeout) {
+    throw new Error(`Set FOUNDRY_READY_TIMEOUT_MS to a whole number of milliseconds from 1 to ${maxReadyTimeout}.`);
+  }
+  return timeout;
+}
 
 function identityKey(identity: Identity) { return `${identity.worldId}:${identity.userId}`; }
 
@@ -58,61 +70,78 @@ export async function loadConfig(env = process.env, file = configPath): Promise<
   return { identities: [parsed.data], environmentIdentity: true };
 }
 
-class Session {
-  #context?: BrowserContext;
-  #page?: Page;
+type BridgeRequest = {
+  method: WorldMethod;
+  args: unknown;
+  identity: { worldId: string; userId: string };
+};
+
+// Runs inside the Foundry page. Keep it self-contained: Playwright serializes the function.
+async function runWorldCommand({ method, args, identity }: BridgeRequest): Promise<CommandOutcome<any>> {
+  const bridge = (globalThis as any).FoundryMcp;
+  const session = (globalThis as any).game;
+  if (typeof bridge?.call !== "function" || session?.socket?.connected === false) {
+    return { error: { code: "WORLD_UNAVAILABLE", message: "The Foundry session is disconnected." } };
+  }
+  const current = await bridge.call("status", {});
+  if (current.value?.worldId !== identity.worldId || current.value?.userId !== identity.userId) {
+    return { error: { code: "WORLD_UNAVAILABLE", message: "The running world or signed-in user does not match this credential." } };
+  }
+  const managed = (globalThis as any).FoundryMcpManaged;
+  if (method.startsWith("managed:")) {
+    if (!managed || !current.value?.fullGm) {
+      return { error: { code: "WORLD_UNAVAILABLE", message: "Managed access is unavailable." } };
+    }
+    if (method === "managed:authority") return { value: await managed.authority(args) };
+    if (method === "managed:take") return { value: managed.take() };
+    if (method === "managed:membership") return { value: managed.membership() };
+    if (method === "managed:complete") {
+      const response = args as { key: string; result: unknown };
+      managed.complete(response.key, response.result);
+      return { value: null };
+    }
+  }
+  return method === "status" ? current : bridge.call(method, args);
+}
+
+class Session implements CommandTransport {
   #identity: ConfiguredIdentity;
   #endpoint: URL;
   #environmentIdentity: boolean;
   #worldReadyTimeout: number;
-  #opening?: Promise<Page>;
+  #commandTimeout: number;
+  #connect: () => Promise<BrowserConnection>;
+  #connected?: { connection: BrowserConnection; page: BrowserSession };
 
-  constructor(identity: ConfiguredIdentity, endpoint: URL, environmentIdentity: boolean, worldReadyTimeout: number) {
+  constructor(identity: ConfiguredIdentity, endpoint: URL, environmentIdentity: boolean, worldReadyTimeout: number,
+    connect: () => Promise<BrowserConnection>, commandTimeout: number) {
     this.#identity = identity;
     this.#endpoint = endpoint;
     this.#environmentIdentity = environmentIdentity;
     this.#worldReadyTimeout = worldReadyTimeout;
+    this.#connect = connect;
+    this.#commandTimeout = commandTimeout;
   }
 
-  async call<T>(browser: Browser, method: string, args: unknown): Promise<T> {
-    const page = await this.#open(browser);
+  async execute<T>(request: Command): Promise<T> {
+    const page = await this.#page();
+    await page.open();
     let deadline: NodeJS.Timeout | undefined;
     try {
-      const evaluation = page.evaluate(async ({ method, args, identity }) => {
-        const bridge = (globalThis as any).FoundryMcp;
-        const session = (globalThis as any).game;
-        if (typeof bridge?.call !== "function" || session?.socket?.connected === false) {
-          return { error: { code: "WORLD_UNAVAILABLE", message: "The Foundry session is disconnected." } };
-        }
-        const current = await bridge.call("status", {});
-        if (current.value?.worldId !== identity.worldId || current.value?.userId !== identity.userId) {
-          return { error: { code: "WORLD_UNAVAILABLE", message: "The running world or signed-in user does not match this credential." } };
-        }
-        const managed = (globalThis as any).FoundryMcpManaged;
-        if (method.startsWith("managed:")) {
-          if (!managed || !current.value?.fullGm) {
-            return { error: { code: "WORLD_UNAVAILABLE", message: "Managed access is unavailable." } };
-          }
-          if (method === "managed:authority") return { value: await managed.authority(args) };
-          if (method === "managed:take") return { value: managed.take() };
-          if (method === "managed:membership") return { value: managed.membership() };
-          if (method === "managed:complete") {
-            const response = args as { key: string; result: unknown };
-            managed.complete(response.key, response.result);
-            return { value: null };
-          }
-        }
-        return method === "status" ? current : bridge.call(method, args);
-      }, { method, args, identity: { worldId: this.#identity.worldId, userId: this.#identity.userId } });
+      const evaluation = page.evaluate<BridgeRequest, CommandOutcome>(
+        runWorldCommand,
+        { method: request.method, args: request.args, identity: { worldId: this.#identity.worldId, userId: this.#identity.userId } }
+      );
       const timeout = new Promise<never>((_, reject) => {
-        deadline = setTimeout(() => reject(new Error("Foundry operation timed out.")), 30000);
+        deadline = setTimeout(() => reject(new Error("Foundry operation timed out.")), this.#commandTimeout);
       });
-      const operation = await Promise.race([evaluation, timeout]);
-      if (operation.error) {
-        if (operation.error.code === "WORLD_UNAVAILABLE") await this.close();
-        throw new WorldError(operation.error.code, operation.error.message);
+      const outcome = await Promise.race([evaluation, timeout]);
+      try {
+        return settle(outcome as CommandOutcome<T>);
+      } catch (error) {
+        if (error instanceof WorldError && error.code === "WORLD_UNAVAILABLE") await this.close();
+        throw error;
       }
-      return operation.value as T;
     } catch (error) {
       if (error instanceof WorldError) throw error;
       await this.close();
@@ -122,73 +151,34 @@ class Session {
     }
   }
 
-  async #open(browser: Browser) {
-    if (this.#page && !this.#page.isClosed()) return this.#page;
-    this.#opening ??= this.#login(browser).finally(() => { this.#opening = undefined; });
-    return this.#opening;
-  }
-
-  async #login(browser: Browser) {
-    const id = this.#identity;
-    const endpoint = this.#endpoint;
-    const sessionFile = join(profileDir, `${id.worldId}-${id.userId}.json`);
-    let storageState;
-    // A fresh process in the Compose quick-start verifies its current password against Foundry.
-    if (!this.#environmentIdentity) {
-      await mkdir(profileDir, { recursive: true, mode: 0o700 });
-      try { storageState = JSON.parse(await readFile(sessionFile, "utf8")); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-    }
-    this.#context = await browser.newContext({ storageState, viewport: { width: 1440, height: 900 } });
-    await this.#context.addInitScript(origin => {
-      if (location.origin === origin) localStorage.setItem("core.noCanvas", "true");
-    }, endpoint.origin);
-    const page = await this.#context.newPage();
-    let guidance = "Check FOUNDRY_URL and make sure the Foundry server is reachable from the MCP container.";
-    try {
-      const origin = endpoint.origin;
-      await page.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-      await page.goto(new URL("game", endpoint.href.replace(/\/?$/, "/")).href, { waitUntil: "commit", timeout: 15000 });
-      if (/\/join\/?$/.test(new URL(page.url()).pathname)) {
-        guidance = "Check that FOUNDRY_USER_ID identifies the dedicated account in the running world.";
-        await page.locator('select[name="userId"]').selectOption(id.userId, { timeout: 12000 });
-        guidance = "Could not sign in. Check FOUNDRY_PASSWORD and make sure the dedicated account is available.";
-        const password = page.locator('input[name="password"]');
-        if (await password.count()) await password.fill(id.accessKey);
-        await page.locator('button[name="join"], button[type="submit"]').first().click({ timeout: 8000 });
-        await page.waitForURL(url => /\/game\/?$/.test(url.pathname), { timeout: 12000, waitUntil: "commit" });
-      }
-      guidance = "Launch the expected world and enable the Foundry MCP module in Manage Modules.";
-      await page.waitForFunction(worldReady, undefined, { timeout: this.#worldReadyTimeout });
-      if (!this.#environmentIdentity) {
-        const state = await this.#context.storageState();
-        await writeFile(sessionFile, JSON.stringify(state), { mode: 0o600 });
-      }
-      this.#page = page;
-      return page;
-    } catch {
-      await this.close();
-      throw new WorldError("WORLD_UNAVAILABLE", guidance);
-    }
+  async #page() {
+    const connection = await this.#connect();
+    if (this.#connected?.connection === connection) return this.#connected.page;
+    const previous = this.#connected;
+    const page = connection.open(this.#identity, {
+      endpoint: this.#endpoint,
+      profileDirectory: profileDir,
+      environmentIdentity: this.#environmentIdentity,
+      worldReadyTimeout: this.#worldReadyTimeout
+    });
+    this.#connected = { connection, page };
+    if (previous) await previous.page.close().catch(() => {});
+    return page;
   }
 
   async logout() {
-    if (!this.#page || this.#page.isClosed()) return;
-    await this.#page.evaluate(() => (globalThis as any).game?.logOut());
-    await this.#page.waitForURL(url => url.pathname.endsWith("/join"), { timeout: 5000, waitUntil: "commit" });
+    if (this.#connected) await this.#connected.page.logout();
   }
 
   async close() {
-    const context = this.#context;
-    this.#context = undefined;
-    this.#page = undefined;
-    await context?.close().catch(() => {});
+    const connected = this.#connected;
+    this.#connected = undefined;
+    await connected?.page.close().catch(() => {});
   }
 }
 
 export interface World {
-  call<T>(identity: Identity, method: string, args?: unknown): Promise<T>;
+  call<T>(identity: Identity, method: WorldMethod, args?: unknown): Promise<T>;
   auditGm(worldId: string): Identity | undefined;
   worlds(): string[];
   identities(worldId: string): string[];
@@ -198,13 +188,19 @@ export class Foundry implements World {
   #config: Config;
   #endpoint: URL;
   #sessions = new Map<string, Session>();
-  #browser?: Promise<Browser>;
+  #adapter: BrowserAdapter;
+  #connection?: Promise<BrowserConnection>;
   #worldReadyTimeout: number;
+  #commandTimeout: number;
 
-  constructor(config: Config, foundryUrl = process.env.FOUNDRY_URL ?? "http://127.0.0.1:18000", worldReadyTimeout = 30000) {
+  constructor(config: Config, foundryUrl = process.env.FOUNDRY_URL ?? "http://127.0.0.1:18000",
+    worldReadyTimeout = configuredReadyTimeout(),
+    browser: BrowserAdapter = new PlaywrightBrowserAdapter(), commandTimeout = 30000) {
     this.#config = config;
     this.#worldReadyTimeout = worldReadyTimeout;
+    this.#commandTimeout = commandTimeout;
     this.#endpoint = foundryEndpoint(foundryUrl);
+    this.#adapter = browser;
   }
 
   auditGm(worldId: string) {
@@ -214,30 +210,51 @@ export class Foundry implements World {
   worlds() { return [...new Set(this.#config.identities.map(identity => identity.worldId))]; }
   identities(worldId: string) { return this.#config.identities.filter(identity => identity.worldId === worldId).map(identity => identity.userId); }
 
-  async call<T>(identity: Identity, method: string, args: unknown = {}): Promise<T> {
+  transport(identity: Identity): CommandTransport {
+    return { execute: <T>(request: Command) => this.#execute(identity, request) };
+  }
+
+  async call<T>(identity: Identity, method: WorldMethod, args: unknown = {}): Promise<T> {
+    return this.#execute(identity, command(method, args));
+  }
+
+  async #execute<T>(identity: Identity, request: Command): Promise<T> {
     const key = identityKey(identity);
     const configured = this.#config.identities.find(profile => identityKey(profile) === key);
     if (!configured) throw new WorldError("WORLD_UNAVAILABLE", "This Foundry identity has no managed session.");
     let session = this.#sessions.get(key);
     if (!session) {
-      session = new Session(configured, this.#endpoint, this.#config.environmentIdentity === true, this.#worldReadyTimeout);
+      session = new Session(configured, this.#endpoint, this.#config.environmentIdentity === true,
+        this.#worldReadyTimeout, () => this.#connect(), this.#commandTimeout);
       this.#sessions.set(key, session);
     }
-    this.#browser ??= chromium.launch({ headless: true, executablePath: process.env.FOUNDRY_BROWSER_EXECUTABLE, args: ["--disable-dev-shm-usage"] }).then(browser => {
-      browser.on("disconnected", () => {
-        this.#browser = undefined;
+    return session.execute<T>(request);
+  }
+
+  #connect(): Promise<BrowserConnection> {
+    if (this.#connection) return this.#connection;
+    const connection = Promise.resolve().then(() => this.#adapter.connect()).then(opened => {
+      opened.onDisconnect(() => {
+        if (this.#connection !== connection) return;
+        this.#connection = undefined;
         this.#sessions.clear();
       });
-      return browser;
-    }).catch(() => {
-      this.#browser = undefined;
-      throw new WorldError("WORLD_UNAVAILABLE", "Managed Chromium could not start.");
+      return opened;
+    }, error => {
+      if (this.#connection === connection) this.#connection = undefined;
+      throw error instanceof WorldError ? error : new WorldError("WORLD_UNAVAILABLE", "Managed Chromium could not start.");
     });
-    return session.call<T>(await this.#browser, method, args);
+    this.#connection = connection;
+    return connection;
   }
 
   async close(logout = false) {
     if (logout) await Promise.allSettled([...this.#sessions.values()].map(session => session.logout()));
-    await (await this.#browser)?.close();
+    const connection = this.#connection;
+    this.#connection = undefined;
+    this.#sessions.clear();
+    if (!connection) return;
+    const opened = await connection.catch(() => undefined);
+    await opened?.close().catch(() => {});
   }
 }

@@ -1,18 +1,13 @@
 import { assetAuthority, assetReferences, browseAssets, searchAssets, viewAsset } from "./assets.mjs";
+import { genericAdapter } from "./generic-adapter.mjs";
+import { pf2eAdapter } from "./pf2e-adapter.mjs";
 
 const MODULE = "foundry-mcp";
 const JOURNAL_FOLDER_ID = "FoundryMCPJrnl01";
 const NONE = 0;
 const OWNER = 3;
 const PLACEABLES = ["AmbientLight", "AmbientSound", "Drawing", "Level", "Note", "Region", "Tile", "Wall"];
-const TYPES = {
-  journal: "JournalEntry", journal_page: "JournalEntryPage", folder: "Folder", actor: "Actor",
-  item: "Item", spell: "Item", macro: "Macro", scene: "Scene", token: "Token"
-};
-const WORLD_COLLECTIONS = {
-  journal: "journal", folder: "folders", actor: "actors", item: "items", spell: "items",
-  macro: "macros", scene: "scenes"
-};
+const SYSTEM_ADAPTERS = new Map([["pf2e", pf2eAdapter]]);
 const FIELDS = {
   JournalEntry: ["name", "folder", "sort"],
   JournalEntryPage: ["name", "sort", "title", "text", "src", "image", "video", "type"],
@@ -34,6 +29,22 @@ export function status() {
 
 function fail(code, message) {
   throw Object.assign(new Error(message), { code });
+}
+
+function activeAdapter() {
+  return SYSTEM_ADAPTERS.get(globalThis.game?.system?.id) ?? genericAdapter;
+}
+
+function isSystemFamily(family) {
+  return !Object.hasOwn(genericAdapter.families, family) &&
+    [...SYSTEM_ADAPTERS.values()].some(adapter => Object.hasOwn(adapter.families, family));
+}
+
+function familySpec(family) {
+  const adapter = activeAdapter();
+  if (Object.hasOwn(adapter.families, family)) return adapter.families[family];
+  if (isSystemFamily(family)) fail("UNSUPPORTED_SYSTEM", "This record family requires the PF2e game system.");
+  return null;
 }
 
 function ordered(value) {
@@ -86,8 +97,9 @@ async function target(uuid, missingOkay = false) {
 
 function familyOf(doc, family) {
   if (family === "placeable") return PLACEABLES.includes(doc.documentName);
-  if (doc.documentName !== TYPES[family]) return false;
-  return family !== "spell" || doc.type === "spell";
+  const spec = familySpec(family);
+  if (!spec || doc.documentName !== spec.documentName) return false;
+  return !spec.type || doc.type === spec.type;
 }
 
 function authorized(doc, action) {
@@ -107,16 +119,6 @@ function readableData(doc) {
       !["Folder", "Token"].includes(doc.documentName) && !doc.testUserPermission?.(game.user, "OBSERVER")) return {};
   const data = sourceOf(doc);
   if (game.user.isGM) return data;
-  if (doc.documentName === "Item") {
-    if (doc.isIdentified === false) return { type: doc.type };
-    if (data.system?.description) delete data.system.description.gm;
-    if (data.system) delete data.system.identification;
-  }
-  if (doc.documentName === "Actor" && data.system?.details) {
-    delete data.system.details.privateNotes;
-    delete data.system.details.gmNotes;
-    delete data.system.details.gm;
-  }
   if (doc.documentName === "Macro" && !doc.isOwner) delete data.command;
   if (doc.documentName === "JournalEntryPage" && !doc.isOwner && data.text) {
     const content = document.createElement("template");
@@ -126,7 +128,7 @@ function readableData(doc) {
     delete data.text.markdown;
   }
   if (doc.documentName === "Token" && !visible(doc.baseActor)) delete data.actorId;
-  return data;
+  return activeAdapter().redact(doc, data) ?? data;
 }
 
 function fields(documentName) {
@@ -149,6 +151,7 @@ function children(doc) {
 function tree(doc) { return [doc, ...children(doc).flatMap(tree)]; }
 
 async function search({ family, parentUuid, query = "", offset = 0, limit = 25, compendium = false }) {
+  const spec = familySpec(family);
   let docs = [];
   const needle = query.trim().toLocaleLowerCase();
   if (parentUuid) {
@@ -157,22 +160,22 @@ async function search({ family, parentUuid, query = "", offset = 0, limit = 25, 
       for (const name of PLACEABLES) {
         if (parent.constructor.getCollectionName(name)) docs.push(...parent.getEmbeddedCollection(name).values());
       }
-    } else if (TYPES[family] && parent.constructor.getCollectionName(TYPES[family])) {
-      docs = Array.from(parent.getEmbeddedCollection(TYPES[family]).values());
+    } else if (spec && parent.constructor.getCollectionName(spec.documentName)) {
+      docs = Array.from(parent.getEmbeddedCollection(spec.documentName).values());
     }
-  } else if (WORLD_COLLECTIONS[family]) {
-    docs = Array.from(game[WORLD_COLLECTIONS[family]].values());
+  } else if (spec?.collection) {
+    docs = Array.from(game[spec.collection].values());
   } else if (family === "journal_page") {
     docs = game.journal.filter(visible).flatMap(children);
   } else if (family === "token" || family === "placeable") {
     docs = game.scenes.filter(visible).flatMap(children);
   }
   const candidates = docs.filter(doc => familyOf(doc, family) && visible(doc) && (doc.name ?? "").toLocaleLowerCase().includes(needle));
-  if (compendium && !parentUuid && ["item", "spell", "actor", "journal", "macro", "scene"].includes(family)) {
-    for (const pack of game.packs.filter(pack => pack.visible && pack.documentName === TYPES[family])) {
+  if (compendium && !parentUuid && spec?.compendium) {
+    for (const pack of game.packs.filter(pack => pack.visible && pack.documentName === spec.documentName)) {
       const index = await pack.getIndex({ fields: ["name", "type"] });
       for (const row of index) {
-        if ((family !== "spell" || row.type === "spell") && row.name?.toLocaleLowerCase().includes(needle)) {
+        if ((!spec.type || row.type === spec.type) && row.name?.toLocaleLowerCase().includes(needle)) {
           candidates.push({ indexEntry: true, uuid: row.uuid ?? `Compendium.${pack.collection}.${pack.documentName}.${row._id}`, id: row._id, name: row.name, documentName: pack.documentName, type: row.type, pack: pack.collection });
         }
       }
@@ -229,11 +232,12 @@ function flatten(data, prefix = "", entries = {}) {
 function validateFields(documentName, data, action) {
   const values = flatten(data);
   const allowed = fields(documentName);
+  const adapter = activeAdapter();
   for (const path of Object.keys(values)) {
     const root = path.split(".")[0];
     if (!allowed.has(root) || (action === "update" && root === "type") ||
       (action === "update" && documentName === "Token" && ["actorId", "actorLink"].includes(root)) ||
-      (documentName === "Item" && /^system\.location(\.|$)/.test(path))) {
+      adapter.isRestrictedField(documentName, path, action)) {
       fail("INVALID_ARGUMENT", `Field ${path} is unavailable for this operation.`);
     }
   }
@@ -304,7 +308,8 @@ async function edit({ uuid, tokenActor, expectedRevision, patch, artwork }) {
 }
 
 async function create({ family, placeableType, parentUuid, data, sourceUuid, artwork, mcpJournalFolder, id, levelId }) {
-  const documentName = family === "placeable" ? placeableType : TYPES[family];
+  const spec = family === "placeable" ? null : familySpec(family);
+  const documentName = family === "placeable" ? placeableType : spec?.documentName;
   if (!documentName || (family === "placeable" && !PLACEABLES.includes(documentName))) fail("INVALID_ARGUMENT", "Select a supported document type.");
   const parent = parentUuid ? await target(parentUuid) : null;
   const embedded = ["Token", "JournalEntryPage", ...PLACEABLES].includes(documentName);
@@ -317,7 +322,7 @@ async function create({ family, placeableType, parentUuid, data, sourceUuid, art
   const source = sourceUuid ? await target(sourceUuid) : null;
   if (source && !familyOf(source, family)) fail("INVALID_ARGUMENT", "The source has a different record type.");
   if (source && !["Actor", "Item", "Macro", "JournalEntry"].includes(documentName)) fail("INVALID_ARGUMENT", "This record type cannot be copied by this tool.");
-  if (source && (source.isIdentified === false || !Object.keys(readableData(source)).length)) fail("FORBIDDEN", "This user cannot copy the source data.");
+  if (source && (!activeAdapter().canCopySource(source) || !Object.keys(readableData(source)).length)) fail("FORBIDDEN", "This user cannot copy the source data.");
   const overrides = validateFields(documentName, data, "create");
   if (documentName === "Level" && Object.hasOwn(overrides, "background.src") && overrides["background.src"] !== null) {
     overrides["background.src"] = await mapArt(overrides["background.src"]);
@@ -339,9 +344,7 @@ async function create({ family, placeableType, parentUuid, data, sourceUuid, art
   }
   if (documentName === "Actor" && source) payload.items = source.items.filter(visible).map(item => ({ ...readableData(item), _id: item.id }));
   if (documentName === "JournalEntry" && source) payload.pages = source.pages.filter(visible).map(page => readableData(page));
-  if (family === "spell") payload.type = "spell";
-  if (payload.type === "spell" && parent) fail("INVALID_ARGUMENT", "Use assign_spell to give an actor a spell.");
-  if (documentName === "Actor" && !["character", "npc"].includes(payload.type)) fail("INVALID_ARGUMENT", "Select character or npc.");
+  activeAdapter().prepareCreate({ documentName, family, parent, payload });
   if (payload.folder) {
     const folder = await target(`Folder.${payload.folder}`);
     if (folder.type !== (documentName === "Folder" ? payload.type : documentName)) fail("INVALID_ARGUMENT", "The folder has a different document type.");
@@ -396,60 +399,22 @@ async function reorder({ uuid, expectedRevision, pages }) {
   return { checks: addChecks(journal, ...current), steps };
 }
 
-async function assignSpell({ actorUuid, tokenActor, entryUuid, expectedRevision, sourceUuid, id, rank }) {
-  const actor = await select(actorUuid, tokenActor);
-  const entry = await target(entryUuid);
-  const spell = await target(sourceUuid);
-  if (actor.documentName !== "Actor" || entry.parent?.uuid !== actor.uuid || entry.type !== "spellcastingEntry" ||
-    spell.type !== "spell" || !entry.spells || entry.category === "items" || spell.isRitual || (spell.isFocusSpell && !entry.isFocusPool) ||
-    (entry.isFocusPool && !spell.isFocusSpell)) fail("INVALID_ARGUMENT", "Select a compatible spellcasting entry on the receiving actor.");
-  authorized(actor, "update");
-  authorized(entry, "update");
-  matchesRevision(entry, expectedRevision);
-  const usesRank = !spell.isCantrip && !spell.isFocusSpell && (entry.isInnate || entry.isSpontaneous);
-  if (rank !== undefined && !usesRank) fail("INVALID_ARGUMENT", "Rank overrides apply to ranked innate and spontaneous spells.");
-  const heightenedRank = rank ?? spell.rank;
-  if (rank !== undefined && rank < spell.baseRank) fail("INVALID_ARGUMENT", "The rank is lower than the spell's base rank.");
-  const location = { value: entry.id };
-  if (heightenedRank != null && usesRank) {
-    location.heightenedLevel = heightenedRank;
-  }
-  if (spell.parent?.uuid === actor.uuid) {
-    authorized(spell, "update");
-    const patch = Object.fromEntries(Object.entries(location).map(([key, value]) => [`system.location.${key}`, value]));
-    return { checks: addChecks(actor, entry, spell), steps: [work("update", "Item", spell, actor, patch, prepareChanges(spell, patch))] };
-  }
-  const data = readableData(spell);
-  if (!data.system) fail("FORBIDDEN", "This user cannot copy the spell data.");
-  delete data.folder;
-  data.system.location = location;
-  if (spell.pack) data._stats = { compendiumSource: spell.uuid };
-  return { checks: addChecks(actor, entry, spell), steps: [work("create", "Item", id, actor, data, prepareChanges(null, flatten(data)))] };
+const plans = { create, patch: edit, delete: removal, reorder };
+
+function isSystemOperation(operation) {
+  return [...SYSTEM_ADAPTERS.values()].some(adapter => Object.hasOwn(adapter.plans, operation));
 }
 
-async function prepareSlot({ entryUuid, spellUuid, expectedRevision, rank, slot }) {
-  const entry = await target(entryUuid);
-  const spell = await target(spellUuid);
-  if (entry.type !== "spellcastingEntry" || !entry.isPrepared || (entry.isFlexible && rank !== 0) ||
-    spell.type !== "spell" || spell.parent?.uuid !== entry.parent?.uuid || spell.system.location.value !== entry.id ||
-    (rank === 0 ? !spell.isCantrip : spell.isCantrip || rank < spell.baseRank)) {
-    fail("INVALID_ARGUMENT", "Select a spell assigned to this compatible prepared entry.");
-  }
-  authorized(entry, "update");
-  matchesRevision(entry, expectedRevision);
-  const group = entry.system.slots?.[`slot${rank}`];
-  if (!group || slot >= group.max) fail("INVALID_ARGUMENT", "The selected slot does not exist.");
-  const prepared = Array.from({ length: group.max }, (_, index) => group.prepared[index] ?? { id: null, expended: false });
-  prepared[slot] = { id: spell.id, expended: Boolean(prepared[slot].expended) };
-  const patch = { [`system.slots.slot${rank}.prepared`]: prepared };
-  return { checks: addChecks(entry, spell), steps: [work("update", "Item", entry, entry.parent, patch, prepareChanges(entry, patch))] };
+function planContext() {
+  return { select, target, authorized, matchesRevision, readableData, addChecks, work, prepareChanges, flatten };
 }
-
-const plans = { create, patch: edit, delete: removal, reorder, assign_spell: assignSpell, prepare_spell: prepareSlot };
 
 async function plan({ operation, input }) {
-  if (!Object.hasOwn(plans, operation)) fail("INVALID_ARGUMENT", "Unknown mutation.");
-  return plans[operation](input);
+  const adapter = activeAdapter();
+  if (Object.hasOwn(adapter.plans, operation)) return adapter.plans[operation](input, planContext());
+  if (Object.hasOwn(plans, operation)) return plans[operation](input);
+  if (isSystemOperation(operation)) fail("UNSUPPORTED_SYSTEM", "This operation requires the PF2e game system.");
+  fail("INVALID_ARGUMENT", "Unknown mutation.");
 }
 
 function isArchive(journal, kind, userId = null) {
@@ -712,6 +677,9 @@ async function recover({ expectedPlan }) {
     const doc = await target(step.uuid, true);
     if (step.action === "delete") {
       if (doc) fail("UNKNOWN", "A deleted record is still present.");
+      for (const affected of step.affected) {
+        if (await target(affected.uuid, true)) fail("UNKNOWN", "An affected deleted record is still present.");
+      }
       continue;
     }
     if (!doc) fail("UNKNOWN", "A changed record is unavailable.");

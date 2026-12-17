@@ -1,4 +1,8 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  analyzeChangeSet, isUndoRequest, summarizeUndoOperation, validateInversePlan,
+  type UndoAnalysis, type UndoAuthorizer, type UndoOperation, type UndoPreview, type UndoReason, type UndoRequest
+} from "./change-set.ts";
 import { digest, type Audit, type Identity, type MacroOutcome, type Plan, type RecordRef, type Request, type Result, type Step, type Store } from "./storage.ts";
 import { WorldError, type World, type WorldStatus } from "./foundry.ts";
 
@@ -6,10 +10,29 @@ export type Mutation = { operation: string; input: Record<string, unknown> };
 type Ask = Identity & { requestId: string };
 const randomId = () => randomBytes(8).toString("hex");
 const offline = new Set(["WORLD_UNAVAILABLE", "SESSION_LOST", "FOUNDRY_ERROR", "UNKNOWN", "DUPLICATE"]);
+const transientUndo = new Set(["WORLD_UNAVAILABLE", "SESSION_LOST", "AUDIT_UNAVAILABLE", "FOUNDRY_ERROR", "UNKNOWN", "DUPLICATE"]);
 
 function problem(error: unknown) {
   return error instanceof WorldError ? { code: error.code, message: error.message } :
     { code: "UNKNOWN", message: "The outcome could not be verified." };
+}
+
+function undoReason(error: WorldError): UndoReason {
+  if (error.code === "STALE" || error.code === "NOT_FOUND") {
+    return { code: "UNDO_DIVERGENT", message: "A record does not match the state left by this request." };
+  }
+  if (error.code === "FORBIDDEN") {
+    return { code: "FORBIDDEN", message: "This Foundry user cannot apply the required inverse change." };
+  }
+  if (error.code === "INVALID_ARGUMENT" || error.code === "UNSUPPORTED_SYSTEM") {
+    return { code: "UNDO_UNSUPPORTED", message: "A recorded change cannot be restored by this Foundry operation." };
+  }
+  return { code: error.code, message: error.message };
+}
+
+function matchesSeal(expected: string, supplied: string) {
+  return typeof supplied === "string" && /^[0-9a-f]{64}$/.test(supplied) &&
+    timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(supplied, "hex"));
 }
 
 export class Engine {
@@ -130,7 +153,30 @@ export class Engine {
           if (receipt?.seal === step.seal && receipt?.outcome) this.#finishMacro(request, step, receipt.outcome, true);
           continue;
         }
-        const receipt = await this.world.call<string | null>(request, "receipt", { receiptId: step.receiptId });
+        let receipt: string | null;
+        let unavailable = false;
+        try {
+          receipt = await this.world.call<string | null>(request, "receipt", { receiptId: step.receiptId });
+        } catch (error) {
+          if (!(error instanceof WorldError) || error.code !== "AUDIT_UNAVAILABLE") throw error;
+          unavailable = true;
+          receipt = null;
+        }
+        if (receipt == null) {
+          let results: Result[];
+          try {
+            results = await this.world.call<Result[]>(request, "recover", { expectedPlan: step.plan });
+          } catch (error) {
+            if (error instanceof WorldError && (["WORLD_UNAVAILABLE", "SESSION_LOST", "FORBIDDEN"].includes(error.code))) throw error;
+            step.error = { code: "RECEIPT_MISSING", message: "The receipt is missing or unavailable and the current world state could not verify the sealed plan." };
+            this.store.save(request);
+            continue;
+          }
+          this.#finish(request, step, results.map(result => ({
+            ...result, verification: "state", ...(unavailable ? { receiptUnavailable: true } : { receiptMissing: true })
+          })));
+          continue;
+        }
         if (receipt !== step.seal) continue;
         let results: Result[];
         try {
@@ -159,13 +205,19 @@ export class Engine {
           changes.push(result);
         } else if (result.action === "delete" || result.action === "execute") {
           changes.push({ action: result.action, target: { worldId: request.worldId, uuid: result.target.uuid },
-            ...(result.approvalId ? { approvalId: result.approvalId } : {}) });
+            ...(result.approvalId ? { approvalId: result.approvalId } : {}),
+            ...(result.verification ? { verification: result.verification } : {}),
+            ...(result.receiptMissing ? { receiptMissing: true } : {}),
+            ...(result.receiptUnavailable ? { receiptUnavailable: true } : {}) });
         } else {
           try {
             const { uuid, worldId, id, name, documentName, parentUuid, revision } = await this.world.call<Result["target"]>(
               request, "read", { uuid: result.target.uuid }
             );
-            changes.push({ action: result.action, target: { uuid, worldId, id, name, documentName, parentUuid, revision } });
+            changes.push({ action: result.action, target: { uuid, worldId, id, name, documentName, parentUuid, revision },
+              ...(result.verification ? { verification: result.verification } : {}),
+              ...(result.receiptMissing ? { receiptMissing: true } : {}),
+              ...(result.receiptUnavailable ? { receiptUnavailable: true } : {}) });
           } catch { /* A replay must honor current visibility. */ }
         }
       }
@@ -243,6 +295,144 @@ export class Engine {
       }
       await this.#publish(identity.worldId);
       return this.#response(request, status.gm);
+    });
+  }
+
+  async #undoPlans(identity: Identity, analysis: UndoAnalysis) {
+    const plans: Plan[] = [];
+    const reasons: UndoReason[] = [];
+    for (const operation of analysis.operations) {
+      let plan: Plan;
+      try {
+        plan = await this.world.call<Plan>(identity, "plan", { operation: operation.operation, input: operation.input });
+      } catch (error) {
+        if (!(error instanceof WorldError)) throw error;
+        if (transientUndo.has(error.code)) throw error;
+        reasons.push(undoReason(error));
+        continue;
+      }
+      const invalid = validateInversePlan(operation, plan);
+      if (invalid) reasons.push(invalid);
+      else plans.push(plan);
+    }
+    return reasons.length ? { ok: false as const, reasons } : { ok: true as const, plans };
+  }
+
+  #undoConfirmation(identity: Identity, analysis: UndoAnalysis, plans: Plan[]) {
+    return this.store.seal({
+      purpose: "undo",
+      identity: { worldId: identity.worldId, userId: identity.userId },
+      sourceRequestId: analysis.sourceRequestId,
+      sourceHash: analysis.sourceHash,
+      operations: analysis.operations.map((operation: UndoOperation, index) => ({
+        operation: operation.operation, targetUuid: operation.targetUuid,
+        input: operation.input, expectedPlan: plans[index]
+      }))
+    });
+  }
+
+  previewUndo(identity: Identity, sourceRequestId: string): Promise<UndoPreview> {
+    return this.runSerialized(identity.worldId, async () => {
+      const source = this.store.get(identity, sourceRequestId);
+      if (!source) throw new WorldError("NOT_FOUND", "This request ID was not found for the current user and world.");
+      const analysis = analyzeChangeSet(identity, source);
+      const base: UndoPreview = {
+        worldId: identity.worldId, sourceRequestId, undoable: false,
+        targets: analysis.targets, operations: analysis.operations.map(summarizeUndoOperation),
+        reasons: [...analysis.reasons]
+      };
+      if (!analysis.ok || analysis.operations.length === 0) return base;
+      const checked = await this.#undoPlans(identity, analysis);
+      if (!checked.ok) return { ...base, reasons: checked.reasons };
+      return {
+        ...base, undoable: true, reasons: [],
+        confirmation: this.#undoConfirmation(identity, analysis, checked.plans)
+      };
+    });
+  }
+
+  undo(identity: Identity, sourceRequestId: string, requestId: string, confirmation: string, authorize?: UndoAuthorizer) {
+    return this.runSerialized(identity.worldId, async () => {
+      if (this.store.getAsset(identity, requestId)) {
+        throw new WorldError("REQUEST_ID_REUSED", "Use a new request ID for different input.");
+      }
+      const hash = digest(["undo", sourceRequestId, confirmation]);
+      const existing = this.store.get(identity, requestId);
+      if (existing) {
+        if (existing.hash !== hash || !isUndoRequest(existing) || existing.undo.sourceRequestId !== sourceRequestId) {
+          throw new WorldError("REQUEST_ID_REUSED", "Use a new request ID for different input.");
+        }
+        if (authorize) {
+          const source = this.store.get(identity, sourceRequestId);
+          if (!source) throw new WorldError("NOT_FOUND", "This request ID was not found for the current user and world.");
+          const analysis = analyzeChangeSet(identity, source);
+          if (!analysis.ok) throw new WorldError(analysis.reasons[0].code, analysis.reasons[0].message);
+          await authorize(analysis.operations.map(summarizeUndoOperation));
+        }
+        await this.#recover(existing);
+        await this.#publish(identity.worldId);
+        return this.#response(existing);
+      }
+
+      const source = this.store.get(identity, sourceRequestId);
+      if (!source) throw new WorldError("NOT_FOUND", "This request ID was not found for the current user and world.");
+      const analysis = analyzeChangeSet(identity, source);
+      if (!analysis.ok || analysis.operations.length === 0) {
+        const first = analysis.reasons[0] ?? { code: "UNDO_UNSUPPORTED", message: "This request cannot be undone." };
+        throw new WorldError(first.code, first.message);
+      }
+      const checked = await this.#undoPlans(identity, analysis);
+      if (!checked.ok) {
+        const first = checked.reasons[0];
+        throw new WorldError(first.code, first.message);
+      }
+      if (!matchesSeal(this.#undoConfirmation(identity, analysis, checked.plans), confirmation)) {
+        throw new WorldError("STALE", "The undo preview changed. Get a new preview before confirming.");
+      }
+      const summaries = analysis.operations.map(summarizeUndoOperation);
+      if (authorize) await authorize(summaries);
+
+      const status = await this.world.call<WorldStatus>(identity, "status");
+      if (status.systemId !== "pf2e") throw new WorldError("UNSUPPORTED_SYSTEM", "Open the configured PF2e world.");
+      await this.#provision(identity.worldId);
+
+      const undoRequest: UndoRequest = {
+        ...identity, requestId, hash,
+        undo: { sourceRequestId, sourceHash: analysis.sourceHash },
+        steps: analysis.operations.map(operation => ({
+          state: "not_run", operation: operation.operation, input: operation.input
+        }))
+      };
+      this.store.add(undoRequest);
+      for (const [index, step] of undoRequest.steps.entries()) {
+        try {
+          const fresh = await this.world.call<Plan>(identity, "plan", { operation: step.operation, input: step.input });
+          const invalid = validateInversePlan(analysis.operations[index], fresh);
+          if (invalid) throw new WorldError(invalid.code, invalid.message);
+          if (digest(fresh) !== digest(checked.plans[index])) {
+            throw new WorldError("STALE", "The undo preview changed. Get a new preview before confirming.");
+          }
+          const receiptId = this.store.seal({ ...identity, requestId, index }).slice(0, 16);
+          const seal = this.store.seal({ receiptId, expectedPlan: fresh });
+          Object.assign(step, {
+            state: "submitted", plan: fresh, receiptId, seal,
+            userName: status.userName, at: new Date().toISOString()
+          });
+          this.store.save(undoRequest);
+          const results = await this.world.call<Result[]>(identity, "commit", {
+            operation: step.operation, input: step.input, expectedPlan: fresh, receiptId, seal
+          });
+          this.#finish(undoRequest, step, results);
+        } catch (error) {
+          step.error = problem(error);
+          if (step.state !== "submitted" || !offline.has(step.error.code)) step.state = "rejected";
+          if (step.error.code === "AUDIT_UNAVAILABLE") this.#provisioned.delete(identity.worldId);
+          this.store.save(undoRequest);
+          break;
+        }
+      }
+      await this.#publish(identity.worldId);
+      return this.#response(undoRequest, status.gm);
     });
   }
 

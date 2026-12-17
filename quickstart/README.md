@@ -60,7 +60,7 @@ After Foundry verification succeeds, the last command prints the URL and an `Aut
 
 If the port is busy, set `MCP_CONNECT_PORT` in `.env` and run the same commands again. After changing a Foundry setting in `.env`, rerun `up -d` before running `setup`. Use `docker compose ps` to check the container and `docker compose logs --tail=40 mcp` to diagnose startup errors. Use the same `-f` options when managing a Linux installation that uses the override.
 
-This setup binds the MCP endpoint to the current computer. See the [operations guide](https://github.com/Tommo999/foundry-vtt-mcp/blob/main/docs/operations.md) for HTTPS, optional shared artwork storage, and token revocation.
+This setup binds the MCP endpoint to the current computer. See the [operations guide](https://github.com/Tommo999/foundry-vtt-mcp/blob/main/docs/operations.md) for HTTPS, optional shared artwork storage, and token revocation. To restrict which tools a connection can use, set `MCP_TOOL_POLICY` as described under [Tool permissions](https://github.com/Tommo999/foundry-vtt-mcp/blob/main/docs/operations.md#tool-permissions).
 
 ## Update the module and service
 

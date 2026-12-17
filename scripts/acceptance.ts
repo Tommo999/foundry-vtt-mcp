@@ -22,9 +22,12 @@ async function runAcceptance() {
 
   try {
     const { tools } = await client.listTools();
-    assert.ok(tools.some(tool => tool.name === "patch_record"));
+    for (const name of ["patch_record", "search_campaign", "preview_undo", "undo_change_set"]) {
+      assert.ok(tools.some(tool => tool.name === name), `${name} is available`);
+    }
     const world = await result("world_status");
     requireWorld(world, client.expectedWorld);
+    assert.equal(world.worldId, "mcp-disposable", "Use the disposable world for this write verification.");
 
     const journal = await create("journal", { name: `MCP acceptance ${run}` }, { mcpJournalFolder: true });
     const filed = await read(journal.uuid);
@@ -35,14 +38,70 @@ async function runAcceptance() {
     const pages = await result("search_records", { family: "journal_page", parentUuid: journal.uuid });
     assert.equal(pages.records.length, 2);
     const revision = (await read(page.uuid)).revision;
+    const editedContent = "<p>Edited through MCP</p>";
     const journalRequest = `journal-edit-${run}`;
-    const journalPatch = { uuid: page.uuid, expectedRevision: revision, patch: { "text.content": "<p>Edited through MCP</p>" } };
+    const journalPatch = { uuid: page.uuid, expectedRevision: revision, patch: { "text.content": editedContent } };
     await write("patch_record", journalPatch, journalRequest);
     await write("patch_record", journalPatch, journalRequest);
     const stale = await result("patch_record", { ...journalPatch, requestId: randomUUID() });
     assert.equal(stale.steps[0].error?.code, "STALE");
-    assert.equal((await read(page.uuid)).data.text.content, "<p>Edited through MCP</p>");
+    assert.equal((await read(page.uuid)).data.text.content, editedContent);
     assert.equal((await read(second.uuid)).data.text.content, "<p>Keep this</p>");
+
+    const searchTerm = `mcpsearch${run}`;
+    const searchContent = `<p>Search acceptance ${searchTerm} @UUID[${second.uuid}]{Second page}</p>`;
+    const searchRequest = `journal-search-${run}`;
+    await write("patch_record", {
+      uuid: page.uuid,
+      expectedRevision: (await read(page.uuid)).revision,
+      patch: { "text.content": searchContent }
+    }, searchRequest);
+    const searchPage = await read(page.uuid);
+    assert.equal(searchPage.data.text.content, searchContent);
+    const campaign = await result("search_campaign", { query: searchTerm });
+    assert.equal(campaign.worldId, world.worldId);
+    assert.equal(campaign.query, searchTerm);
+    const hit = campaign.results.find((record: any) => record.pageUuid === page.uuid);
+    assert.ok(hit, "search_campaign returns the acceptance journal page");
+    assert.equal(hit.journalUuid, journal.uuid);
+    assert.equal(hit.name, searchPage.name);
+    assert.equal(hit.type, "text");
+    assert.ok(hit.snippet.includes(searchTerm));
+    assert.ok(!hit.snippet.includes("<"));
+    assert.ok(hit.relationships.some((relationship: any) =>
+      relationship.kind === "uuid-link" && relationship.journalUuid === journal.uuid &&
+      relationship.pageUuid === second.uuid && relationship.name === "Second page"));
+
+    const preview = await result("preview_undo", { sourceRequestId: searchRequest });
+    assert.equal(preview.worldId, world.worldId);
+    assert.equal(preview.sourceRequestId, searchRequest);
+    assert.equal(preview.undoable, true, JSON.stringify(preview.reasons));
+    assert.equal(preview.operations.length, 1);
+    assert.equal(preview.operations[0].operation, "patch");
+    assert.equal(preview.operations[0].sourceAction, "update");
+    assert.equal(preview.operations[0].targetUuid, page.uuid);
+    assert.deepEqual(preview.operations[0].fields, ["text.content"]);
+    assert.match(preview.confirmation, /^[0-9a-f]{64}$/);
+
+    const undoRequest = `journal-undo-${run}`;
+    const undoArgs = { sourceRequestId: searchRequest, confirmation: preview.confirmation, requestId: undoRequest };
+    const undone = await write("undo_change_set", undoArgs, undoRequest);
+    assert.equal(undone.operation, "patch");
+    assert.equal(undone.changes[0].action, "update");
+    assert.equal(undone.changes[0].target.uuid, page.uuid);
+    assert.equal((await read(page.uuid)).data.text.content, editedContent);
+    const replayed = await write("undo_change_set", undoArgs, undoRequest);
+    assert.equal(replayed.operation, undone.operation);
+    assert.equal(replayed.state, "confirmed");
+    assert.deepEqual(replayed.changes.map((change: any) => [change.action, change.target.uuid]),
+      undone.changes.map((change: any) => [change.action, change.target.uuid]));
+    const undoStatus = await result("request_status", { requestId: undoRequest });
+    assert.equal(undoStatus.requestId, undoRequest);
+    assert.equal(undoStatus.steps[0].state, "confirmed");
+    assert.equal((await read(page.uuid)).data.text.content, editedContent);
+    const afterUndo = await result("search_campaign", { query: searchTerm });
+    assert.equal(afterUndo.results.some((record: any) => record.pageUuid === page.uuid), false);
+
     const full = process.env.FOUNDRY_MCP_ACCEPTANCE_MODE !== "journal";
     if (full) {
       await write("reorder_journal_pages", { uuid: journal.uuid, expectedRevision: (await read(journal.uuid)).revision, pages: [second.uuid, page.uuid] });
@@ -119,7 +178,9 @@ async function runAcceptance() {
       await remove(secondActor.uuid);
     }
     return { check: "acceptance", world: world.worldId, requestId: journalRequest, journalUuid: journal.uuid, pageUuid: page.uuid,
-      checks: ["journal filing", "edit recovery", "stale revision", ...(full ? ["journal ordering", "PF2e actors, equipment and spells", "macros", "scenes and tokens"] : [])] };
+      searchRequestId: searchRequest, undoRequestId: undoRequest,
+      checks: ["journal filing", "edit recovery", "stale revision", "campaign search attribution", "undo preview, restore and replay",
+        ...(full ? ["journal ordering", "PF2e actors, equipment and spells", "macros", "scenes and tokens"] : [])] };
   } finally {
     await client.close();
   }
