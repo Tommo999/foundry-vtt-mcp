@@ -36,9 +36,11 @@ A pending request expires after ten minutes. An approved grant lasts 30 days. Ac
 
 ## Tool coverage
 
-Managed full GM access includes world status, searches and record reads, supported record mutations and batches, deletion previews, journal page ordering, and spell operations supported by the game system. The asset configuration adds image viewing, browsing, search, uploads, and moves under the world-specific asset folder.
+Managed full GM access includes world status, record and campaign searches, record reads, supported record mutations and batches, deletion previews, journal page ordering, undo previews and change-set undo, and spell operations supported by the game system. The asset configuration adds image viewing, browsing, search, uploads, and moves under the world-specific asset folder.
 
-Player-delegated coverage is restricted to supported operations permitted to that player; macros, assets and GM-only operations are unavailable.
+Player-delegated coverage is restricted to common tools supported for that player. Campaign search reads at most 25 pages per call. Macros, assets and GM-only operations are unavailable.
+
+Each managed grant is a separate identity in `MCP_TOOL_POLICY`. A policy entry can only remove tools. The read-only preset includes `search_campaign`, `preview_undo`, and `request_status`. `undo_change_set` requires an explicit allowlist and each inverse operation tool it may use. See [Tool permissions](operations.md#tool-permissions).
 
 The managed listener excludes `run_macro` because the existing tool executes JavaScript in a GM browser. It also blocks direct creation and mutation of world script macros. World setup, account administration, package installation, unrestricted filesystem access, and other actions available through the native GM interface are outside the toolset. Legacy script macro approvals continue to work through the legacy listener.
 
@@ -57,4 +59,4 @@ Player delegation does not permit macros, assets, or GM-only operations. The man
 - Avoid recording Authorization headers, cookies, OAuth query strings, or upload tickets in access logs. Keep the state directory private. The grant database stores redacted access events. Request receipts are separate operational state and may include world data needed for recovery.
 - Set `MCP_MANAGED_ENABLED` to `0` and restart the service to close the listener. Revoke grants first if they should stay revoked when managed mode is enabled again. Back up the managed state separately before upgrading. Existing legacy tokens are never converted to managed grants.
 
-For test-stack instructions, see [Maintainer testing](maintainer-testing.md).
+For test-stack instructions, see [Maintainer testing](maintainer-testing.md). The verified managed GM and player flows are recorded in [ACCEPTANCE.md](../ACCEPTANCE.md).

@@ -30,7 +30,7 @@ For a same-computer HTTP test, set `MCP_LOCAL_HTTP=1` and retain `MCP_BIND_IP=12
 
 The Windows data drive on the development host uses exFAT. The test stack stores Foundry's configuration, worlds, systems, and managed artwork in Linux Docker volumes. Stop it with `docker compose --profile mcp stop` to preserve the test data. See the [acceptance checklist](../ACCEPTANCE.md) for live checks.
 
-To package a release from `main`, run the **Quick-start release** GitHub Actions workflow with the tag matching the module and Node package versions. It builds the versioned image and creates a draft with the manifest, module ZIP, and digest-pinned Compose bundle. Verify that the ZIP includes the same manifest as the standalone asset and that its download URL points at that release. Publish verified stable drafts as **latest** so Foundry’s manifest URL resolves to the current stable version.
+To package a release from `main`, run the **Quick-start release** GitHub Actions workflow with the tag matching the module and Node package versions. The workflow runs only from `main` and rejects a tag that does not match both `module/module.json` and `package.json`. It builds the versioned image and creates a draft with the manifest, module ZIP, and digest-pinned Compose bundle. Verify that the ZIP includes the same manifest as the standalone asset and that its download URL points at that release. Publish verified stable drafts as **latest** so Foundry’s manifest URL resolves to the current stable version.
 
 ## Managed MCP verification
 
@@ -45,3 +45,5 @@ Run `node scripts/verify-player-access.mjs` with the same environment to verify 
 Run `node scripts/verify-receipt-loss.ts` without a managed listener. It signs in to the disposable world as the review GM, commits a write while discarding the acknowledgement, deletes the receipt page, and confirms the sealed plan from matching state with one Change Log entry. A divergent document must stay `unknown`. It removes its fixtures.
 
 For shared-volume asset verification, build the current test image with `docker build -t foundry-mcp-managed:verify .`. Set `FOUNDRY_TEST_MANAGED_IMAGE` to that tag and rerun the HTTPS smoke test. It attaches to the disposable Docker network and asset volume, then checks an image upload, image view and search, and refusal to browse outside the test world's asset folder.
+
+At `efab431`, the authority, OAuth, player-delegation, receipt-loss, shared-volume asset, and macro suites pass against the disposable world on Foundry 14.371 with PF2e 8.7.2. See [ACCEPTANCE.md](../ACCEPTANCE.md) for the verified flows and remaining checks.

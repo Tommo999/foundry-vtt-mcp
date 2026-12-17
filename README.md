@@ -12,9 +12,13 @@ Foundry VTT MCP connects an AI assistant to your existing Pathfinder 2e world in
 - Preview deletions and image moves, undo recent record changes after a confirmed preview, check the outcome of interrupted requests, and review confirmed changes in the GM Change Log.
 - Run reviewed Foundry script macros as a full Gamemaster, using the arguments the macro expects.
 
+## Project status
+
+The latest stable release is v0.4.0. The v2 development build adds campaign search, per-connection tool policy, and conflict-aware undo. The [acceptance record](ACCEPTANCE.md) lists the verified checks and the remaining gaps. Package and module metadata still report 0.4.0 until the v2 release is prepared. Optional managed OAuth and shared-storage artwork are verified in the disposable test world.
+
 ## Installation
 
-You’ll need a running Pathfinder 2e world, permission to install modules, and Docker with Compose. The project was tested with Foundry 14.371 and Pathfinder 2e 8.7.2. The quick-start runs the MCP service alongside your existing Foundry installation.
+You’ll need a running Pathfinder 2e world, permission to install modules, and Docker with Compose. The project was tested with Foundry 14.371 and Pathfinder 2e 8.7.2 in the disposable acceptance world. Core acceptance and read-only reconnect checks also passed on a live world running Foundry 14.371 and Pathfinder 2e 8.7.0. The quick-start runs the MCP service alongside your existing Foundry installation.
 
 1. Download and extract `foundry-mcp-quickstart.zip` from the [latest GitHub release](https://github.com/Tommo999/foundry-vtt-mcp/releases/latest).
 2. In Foundry Setup, open **Add-on Modules → Install Module** and paste the [Foundry MCP manifest URL](https://github.com/Tommo999/foundry-vtt-mcp/releases/latest/download/module.json) into **Manifest URL**. Install the module, enable it in your world, and create a dedicated Gamemaster account for the MCP service.
@@ -30,7 +34,7 @@ The second command verifies the Foundry connection and prints the URL and author
 
 [Full installation instructions](quickstart/README.md) · [Troubleshooting, HTTPS, and shared artwork storage](docs/operations.md)
 
-For optional remote connections approved from inside Foundry, see the [Managed MCP access guide](docs/managed-access.md). Each approved grant is independent and follows its own connection profile and tool policy.
+For optional remote connections approved from inside Foundry, see the [Managed MCP access guide](docs/managed-access.md). Each approved grant is independent and follows its own connection profile and tool policy. To limit a local identity or managed grant to the read-only preset or an allowlist, set `MCP_TOOL_POLICY` as described under [Tool permissions](docs/operations.md#tool-permissions).
 
 ## Tools
 

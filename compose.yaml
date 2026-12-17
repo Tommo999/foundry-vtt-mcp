@@ -11,12 +11,14 @@ services:
     image: ${FOUNDRY_IMAGE:-ghcr.io/felddy/foundryvtt:14.371.0}
     hostname: foundry-mcp-test
     user: "0:0"
+    restart: unless-stopped
     depends_on:
       asset-storage-init:
         condition: service_completed_successfully
     environment:
       FOUNDRY_TELEMETRY: "false"
       FOUNDRY_UPNP: "false"
+      FOUNDRY_WORLD: "mcp-disposable"
       CONTAINER_PRESERVE_CONFIG: "true"
     volumes:
       - type: bind
