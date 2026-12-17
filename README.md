@@ -14,7 +14,7 @@ Foundry VTT MCP connects an AI assistant to your existing Pathfinder 2e world in
 
 ## Project status
 
-The latest stable release is v0.4.0. The v2 development build adds campaign search, per-connection tool policy, and conflict-aware undo. The [acceptance record](ACCEPTANCE.md) lists the verified checks and the remaining gaps. Package and module metadata still report 0.4.0 until the v2 release is prepared. Optional managed OAuth and shared-storage artwork are verified in the disposable test world.
+Version 2.0.0 adds campaign search, per-connection tool policy, and conflict-aware undo. The [acceptance record](ACCEPTANCE.md) lists the verified checks and the remaining gaps. Optional managed OAuth and shared-storage artwork are verified in the disposable test world.
 
 ## Installation
 

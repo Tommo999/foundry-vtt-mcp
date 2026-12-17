@@ -6,12 +6,11 @@ permissions. Destructive operations have previews, and request tracking recovers
 interrupted writes.
 
 - Repository: https://github.com/Tommo999/foundry-vtt-mcp (public)
-- Release: v0.4.0 is the latest stable release. Baseline Foundry 14.371, PF2e 8.7.2.
-- Development branch: `v2/capability-registry` at `efab431` is the v2 development
-  build. `package.json` and `module/module.json` still report 0.4.0.
-- Status (17 Dec 2026, `efab431`): `node --test` passes 124 tests and `npm run check`
-  succeeds. Optional disposable suites (managed authority, OAuth, player delegation,
-  receipt loss, shared-volume artwork, macros) pass on Foundry 14.371 with PF2e 8.7.2.
+- Release: v2.0.0 is prepared on `v2/capability-registry` for `main`. Baseline Foundry
+  14.371, PF2e 8.7.2. `package.json` and `module/module.json` report 2.0.0.
+- Status (17 Dec 2026): `node --test` passes 124 tests and `pnpm check` succeeds. Optional
+  disposable suites (managed authority, OAuth, player delegation, receipt loss,
+  shared-volume artwork, macros) passed at `efab431` on Foundry 14.371 with PF2e 8.7.2.
   Live-world core acceptance and read-only post-restart reconnection pass on Foundry
   14.371 with PF2e 8.7.0. Glimmerkeep runs the `glimmerkeep-mcp` Compose stack, separate
   from its Foundry service in `my-vtt`, with managed OAuth, player delegation, and shared artwork
@@ -51,9 +50,11 @@ pnpm start    # service/server.ts
 
 ## Open work
 
-- Release the v2 development build. Merging `v2/capability-registry` to `main`, setting
-  matching versions in `package.json` and `module/module.json`, tagging, and running the
-  Quick-start release workflow remain. The current build is not a published 2.0 release.
+- Publish v2.0.0. The version metadata and quick-start image tag are set on
+  `v2/capability-registry`. Merge it to `main`, then run the Quick-start release workflow
+  from `main` with version `v2.0.0` and publish the verified draft as **latest**. Until
+  that publishes, v0.4.0 remains the latest published release. See
+  `docs/maintainer-testing.md`.
 - Managed OAuth ships in v0.4.0 but is still off in the live deployment. Enabling it
   needs a public HTTPS endpoint, a dedicated executor account and a separate approver;
   verify it against the connected world and account before relying on it. The same
